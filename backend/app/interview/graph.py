@@ -7,6 +7,7 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
+from backend.app.evaluation.pipeline import EvaluationPipeline
 from backend.app.interview.engine.base import BaseInterviewEngine
 from backend.app.interview.nodes.answer import node_await_answer
 from backend.app.interview.nodes.context import node_retrieve_context
@@ -22,6 +23,7 @@ def build_interview_graph(
     retrieval_service: RetrievalService | None = None,
     engine: BaseInterviewEngine | None = None,
     checkpointer: BaseCheckpointSaver[Any] | None = None,
+    pipeline: EvaluationPipeline | None = None,
 ) -> CompiledStateGraph[InterviewState, Any, Any, Any]:
     """Build and compile the GrillMe interview StateGraph.
 
@@ -29,11 +31,16 @@ def build_interview_graph(
         retrieval_service: Optional RAG RetrievalService for code context retrieval.
         engine: Optional interview engine for question generation, evaluation, and reporting.
         checkpointer: Optional LangGraph BaseCheckpointSaver (e.g. SqliteSaver).
+        pipeline: Optional EvaluationPipeline for fact-checking candidate answers.
 
     Returns:
         A compiled StateGraph ready to invoke or stream with thread_id configs.
     """
     builder: StateGraph[InterviewState, Any, Any, Any] = StateGraph(InterviewState)
+
+    active_pipeline = pipeline
+    if active_pipeline is None and retrieval_service is not None:
+        active_pipeline = EvaluationPipeline(retrieval_service=retrieval_service)
 
     def retrieve_context_step(state: InterviewState, config: RunnableConfig) -> dict[str, Any]:
         return node_retrieve_context(state, config=config, retrieval_service=retrieval_service)
@@ -45,7 +52,9 @@ def build_interview_graph(
         return node_await_answer(state, config=config)
 
     def evaluate_answer_step(state: InterviewState, config: RunnableConfig) -> dict[str, Any]:
-        return node_evaluate_answer(state, config=config, engine=engine)
+        return node_evaluate_answer(
+            state, config=config, engine=engine, pipeline=active_pipeline
+        )
 
     def finalize_report_step(state: InterviewState, config: RunnableConfig) -> dict[str, Any]:
         return node_finalize_report(state, config=config, engine=engine)

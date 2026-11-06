@@ -18,10 +18,10 @@ This roadmap breaks down the construction of GrillMe from absolute zero into sma
 [Phase 2: RAG & Indexing (ChromaDB via Abstraction)]       ──► COMPLETED
                │
                ▼
-[Phase 3: LangGraph Orchestrator (SQLite Pause/Resume Checkpoints)]
+[Phase 3: LangGraph Orchestrator (SQLite Pause/Resume Checkpoints)] ──► COMPLETED
                │
                ▼
-[Phase 4: Answer Evaluation & Fact-Checking]
+[Phase 4: Answer Evaluation & Fact-Checking]               ──► COMPLETED
                │
                ▼
 [Phase 5: Report Synthesis, Explanations & Retry Questions]
@@ -159,24 +159,24 @@ Continuous Workstream: Evaluation, Benchmarking & Experiments
 
 ## Phase 4: Answer Evaluation & Evidence-Based Fact-Checking
 
-- **Status:** *Not Started*
-- **Objective:** Create the evaluation and fact-checking engine that compares a candidate's verbal claims against retrieved code evidence to detect inaccuracies or hand-waving using a fixed grading rubric.
+- **Status:** *Completed*
+- **Objective:** Create the evaluation and fact-checking engine that compares a candidate's verbal claims against retrieved code evidence to detect inaccuracies, hallucinations, or contradictions using a fixed grading rubric and adaptive follow-up probing.
 - **Implementation Tasks:**
-  - Implement claim extraction query generator to pull technical assertions from candidate answers.
-  - Implement evaluation prompt scoring answers across fixed rubric dimensions:
-    - Technical Accuracy (1–5)
-    - Implementation Depth (1–5)
-    - Architectural Clarity (1–5)
-    - Edge Case Awareness (1–5)
-  - Implement discrepancy detection: flag when a candidate claims an implementation detail that contradicts the actual codebase.
-  - Identify weak topics and generate targeted feedback, code explanations, and potential retry questions.
-  - Connect evaluator output to LangGraph state to trigger adaptive follow-up probes when responses are vague or inaccurate.
+  - **Batch A:** Implement evaluation domain models (`ExtractedClaim`, `ClaimVerdict`, `EvidenceCitation`, `ClaimVerification`, `DiscrepancyReport`, `EvaluationDimensions`, `EnhancedEvaluationResult`) and prompt foundations with security delimiters (`backend/app/evaluation/models.py`, `backend/app/evaluation/prompts.py`).
+  - **Batch B:** Implement deterministic fact-checking evaluator (`FactCheckingEvaluator`), `MockEvaluator`, and `BaseEvaluator` abstraction with 5-stage verification order, source citation preservation, and multi-dimensional scoring (`backend/app/evaluation/evaluator.py`).
+  - **Batch C:** Implement targeted RAG search and `EvaluationPipeline` connecting candidate assertions to repository retrieval with strict repository scoping (`backend/app/evaluation/pipeline.py`).
+  - **Batch D:** Connect `EvaluationPipeline` to LangGraph's `node_evaluate_answer` with engine fallback, and wire `node_generate_question` with adaptive follow-up probing targeted at contradicted claims, respecting `max_follow_ups` and `max_turns` (`backend/app/interview/nodes/`, `backend/app/interview/engine/mock.py`, `backend/app/interview/graph.py`, `backend/app/interview/services/interview_service.py`, `backend/app/interview/dependencies.py`).
+  - **Batch E:** Conduct comprehensive verification, audit critical edge cases (missing evidence handling, citation provenance, duplicate answer prevention, follow-up budget limits), and update system documentation (`ARCHITECTURE.md`, `DECISIONS.md`, `ROADMAP.md`).
 - **Expected Deliverables:**
-  - Module: `src/grillme/evaluation/` (or `backend/app/evaluation/`) containing evaluator, claim extractor, and rubrics.
-  - Unit tests with paired "accurate answer" and "hallucinated answer" scenarios.
+  - Module: `backend/app/evaluation/` containing evaluator models, prompt builders, fact-checking evaluator, and evaluation pipeline.
+  - Integration: Updated `backend/app/interview/` nodes and graph supporting evaluation and adaptive probing.
+  - Automated test suites: `tests/test_evaluation_contracts.py` (30 tests), `tests/test_evaluation_prompts.py` (15 tests), `tests/test_evaluation_fact_checker.py` (20 tests), `tests/test_evaluation_pipeline.py` (14 tests), and `tests/test_interview_adaptive_probing.py` (9 tests).
 - **Verification Criteria:**
-  - Evaluator reliably flags answers claiming non-existent libraries or inverted logic as unsupported by repository evidence.
-  - Accurate explanations receive high rubric scores and extract corroborating code line citations.
+  - Evaluator reliably flags answers claiming non-existent libraries or contradictory architecture with typed `DiscrepancyReport` and `CONTRADICTED` verdict. (Verified: `test_evaluation_fact_checker.py`).
+  - Accurate explanations receive high rubric scores and extract corroborating code line citations with genuine file provenance. (Verified: `test_evaluation_fact_checker.py`).
+  - Missing repository evidence is safely marked `UNVERIFIED_INSUFFICIENT_EVIDENCE` with zero fabricated citations. (Verified: `test_evaluation_fact_checker.py`).
+  - Adaptive follow-up probing loops target detected discrepancies while strictly respecting `max_follow_ups` and `max_turns`. (Verified: `test_interview_adaptive_probing.py`).
+  - Full test suite across repository passes (185 tests), Ruff and Mypy 100% clean. (Verified).
 
 ---
 

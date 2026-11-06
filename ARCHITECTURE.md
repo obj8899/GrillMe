@@ -274,7 +274,118 @@ class InterviewState(TypedDict):
 
 ---
 
-## 6. Proposed Technology Stack
+## 6. Answer Evaluation & Evidence-Based Fact-Checking Architecture (Phase 4)
+
+Phase 4 introduces structured, evidence-grounded evaluation to assess candidate answers against actual repository code. Rather than treating evaluation as an opaque single-prompt LLM call, GrillMe decomposes evaluation into a modular, verifiable pipeline: claim extraction, targeted RAG retrieval, fact-checking against repository evidence, multi-dimensional scoring, and adaptive follow-up routing.
+
+```mermaid
+flowchart TD
+    subgraph Input["Candidate Input & Context"]
+        Answer["Candidate Answer"]
+        TurnContext["Turn Context (Topic, Question, Rubric)"]
+    end
+
+    subgraph Claims["Claim Extraction"]
+        Extractor["Claim Extractor (Entity & Keyword Heuristics / LLM)"]
+        ActiveClaims["List of Extracted Claims"]
+    end
+
+    subgraph TargetedRAG["Targeted Evidence Retrieval"]
+        QueryBuilder["Targeted Query Builder (Entities + Terms)"]
+        RetrievalService["Phase 2 RetrievalService (ChromaDB + Scope)"]
+        RetrievedEvidence["Retrieved Context Chunks (Scoped by repo_id)"]
+    end
+
+    subgraph FactChecking["Fact-Checking & Verification"]
+        Verifier["Fact-Checking Evaluator"]
+        OrderCheck{"Order of Verification"}
+        Contradiction["Contradiction Check (Known Architecture)"]
+        Corroboration["Corroboration Check (Symbol / Content Match)"]
+        GeneralKnowledge["General Knowledge Filter"]
+        Insufficient["Insufficient Evidence Fallback (Unverified)"]
+    end
+
+    subgraph Scoring["Multi-Dimensional Scoring & Synthesis"]
+        DimensionScorer["Dimension Scorer (1-5 Scale)"]
+        TechAcc["Technical Accuracy"]
+        ImplDepth["Implementation Depth"]
+        ArchClarity["Architectural Clarity"]
+        EdgeCases["Edge Case Awareness"]
+        ReportSynth["Feedback & Discrepancy Synthesis"]
+    end
+
+    subgraph Routing["Adaptive Probing in LangGraph"]
+        EnhancedResult["EnhancedEvaluationResult (with Legacy Fields)"]
+        RouteCheck{"Contradiction or Acc < 3.0?"}
+        ProbeFollowUp["Probe Follow-up (Follow-up Budget Guarded)"]
+        NextTopic["Advance to Next Topic"]
+    end
+
+    Answer --> Extractor --> ActiveClaims
+    ActiveClaims --> QueryBuilder
+    TurnContext --> QueryBuilder
+    QueryBuilder --> RetrievalService --> RetrievedEvidence
+
+    ActiveClaims --> Verifier
+    RetrievedEvidence --> Verifier
+    Verifier --> OrderCheck
+    OrderCheck --> Contradiction
+    OrderCheck --> Corroboration
+    OrderCheck --> GeneralKnowledge
+    OrderCheck --> Insufficient
+
+    Contradiction & Corroboration & GeneralKnowledge & Insufficient --> DimensionScorer
+    DimensionScorer --> TechAcc & ImplDepth & ArchClarity & EdgeCases
+    DimensionScorer --> ReportSynth --> EnhancedResult
+
+    EnhancedResult --> RouteCheck
+    RouteCheck -->|Yes & Follow-ups < Max| ProbeFollowUp
+    RouteCheck -->|No or Follow-up Limit Reached| NextTopic
+```
+
+### 6.1 Evaluation Domain Models and Contracts (`backend/app/evaluation/models.py`)
+All evaluation data structures are strictly typed using Pydantic v2:
+- `ClaimCategory`: Classification of assertions (`architecture`, `implementation`, `configuration`, `dependency`, `performance`, `general_concept`).
+- `ExtractedClaim`: Atomic technical assertion extracted from the answer with confidence score and extracted terms.
+- `ClaimVerdict`: Four-verdict taxonomy:
+  - `CORROBORATED`: Supported by explicit retrieved repository code.
+  - `CONTRADICTED`: Directly refuted by repository code.
+  - `UNVERIFIED_INSUFFICIENT_EVIDENCE`: Repository evidence neither confirms nor contradicts the claim. **Crucially, missing evidence is never treated as a contradiction.**
+  - `GENERAL_KNOWLEDGE`: Recognized as general computer science or software engineering knowledge not specific to the repository.
+- `EvidenceCitation`: Ground-truth reference capturing `file_path`, `start_line`, `end_line`, and `snippet`. Citations are strictly constructed from actual retrieved chunks; zero citations are fabricated when retrieval returns empty context.
+- `ClaimVerification`: Verification outcome for a claim, including verdict, reasoning, and supporting citations.
+- `DiscrepancyReport`: Actionable report generated when a claim is contradicted, including claimed assertion, codebase reality, severity, citations, and human-readable explanation.
+- `EvaluationDimensions`: Standardized 1–5 scoring across 4 dimensions: Technical Accuracy, Implementation Depth, Architectural Clarity, and Edge Case Awareness.
+- `EnhancedEvaluationResult`: Unified evaluation model that encapsulates claims, verifications, discrepancies, and dimensions, while maintaining complete backward compatibility with Phase 3's `AnswerEvaluationResult` fields (`feedback`, `correctness`, `strengths`, `weaknesses`, `suggested_improvements`, `should_follow_up`).
+
+### 6.2 Fact-Checking Evaluator (`FactCheckingEvaluator`)
+The evaluator executes a deterministic, 5-stage verification sequence:
+1. **Empty Retrieval Safeguard:** If no context chunks are supplied, claims asserting general concepts are marked `GENERAL_KNOWLEDGE`, while repository-specific claims are safely marked `UNVERIFIED_INSUFFICIENT_EVIDENCE`. Zero discrepancies or fabricated citations are emitted.
+2. **Contradiction Detection:** Checks for explicit architectural contradictions against verified codebase facts (e.g., claiming MongoDB when the codebase uses SQLite/SQLAlchemy, or Flask when using FastAPI).
+3. **Corroborating Evidence Matching:** Searches retrieved chunks for matching symbols, functions, classes, and keyword patterns. When corroborating evidence is found, creates an `EvidenceCitation` preserving exact file path and line numbers.
+4. **General Knowledge Classification:** Identifies standard algorithms, design patterns, and engineering principles that do not require codebase corroboration.
+5. **Insufficient Evidence Fallback:** If a claim cannot be verified or contradicted, it is marked `UNVERIFIED_INSUFFICIENT_EVIDENCE`.
+
+### 6.3 Evaluation Pipeline (`EvaluationPipeline`)
+`EvaluationPipeline` (`backend/app/evaluation/pipeline.py`) coordinates between retrieval and evaluation:
+- Generates targeted search queries combining extracted candidate assertions, topic terms, and the current question.
+- Invokes `RetrievalService.search_context` with strict repository isolation (`repo_id`).
+- Normalizes search results into lightweight `ContextChunkRef` objects.
+- Passes retrieved evidence into `FactCheckingEvaluator.evaluate`.
+
+### 6.4 LangGraph Integration & Adaptive Follow-Up Probing
+The evaluation pipeline integrates directly with LangGraph:
+- **`node_evaluate_answer`:** Evaluates the candidate answer via `EvaluationPipeline` (or falls back to `BaseInterviewEngine`). Updates `InterviewState["latest_evaluation"]` and the corresponding turn in `InterviewState["turns"]`.
+- **Adaptive Question Generation:** When an answer triggers follow-up probing, `node_generate_question` receives `previous_evaluation` containing discrepancy reports and formulates a targeted probe referencing the candidate's exact contradiction and the actual codebase behavior.
+- **Progression Routing (`route_progression`):** Follow-up probing is triggered only when:
+  - An explicit contradiction is detected (`len(discrepancies) > 0` or verdict `CONTRADICTED`), OR
+  - Technical accuracy is severely lacking (`score < 3.0`).
+  - **Insufficient evidence safeguard:** When repository evidence is absent, `technical_accuracy` defaults to 3.5, guaranteeing that missing evidence alone never triggers an unnecessary follow-up probe.
+- **Budget Guards:** Follow-up probes increment `follow_up_count` and are strictly bounded by `max_follow_ups` (default: 2 per topic) and `max_turns` overall, preventing infinite probing loops.
+
+---
+
+## 7. Proposed Technology Stack
 
 > **Note:** The components listed below represent the confirmed architectural direction. Decisions marked with *(Proposed)* will be validated during early implementation phases.
 
@@ -291,7 +402,7 @@ class InterviewState(TypedDict):
 
 ---
 
-## 7. Benchmark-Based Evaluation Strategy
+## 8. Benchmark-Based Evaluation Strategy
 
 To ensure objective grading, reliable fact-checking, and protection against evaluation hallucination, GrillMe uses a **manually verified benchmark approach**. Evaluation assesses retrieval quality and answer grading rigor—not merely whether the code runs without crashes:
 
@@ -311,7 +422,7 @@ To ensure objective grading, reliable fact-checking, and protection against eval
 
 ---
 
-## 8. Important Design Decisions & Trade-Offs
+## 9. Important Design Decisions & Trade-Offs
 
 ### 1. Static RAG vs. Dynamic Container Execution
 - **Decision:** Use static repository analysis and RAG rather than executing candidate code in sandboxed containers.
@@ -331,7 +442,7 @@ To ensure objective grading, reliable fact-checking, and protection against eval
 
 ---
 
-## 9. Security and Privacy Considerations
+## 10. Security and Privacy Considerations
 
 1. **Public Repositories Only:** Restricting v1 strictly to public repositories avoids handling OAuth tokens or private intellectual property.
 2. **Untrusted Input Treatment:** All repository content (code, comments, `README.md`) and candidate answers are treated strictly as **untrusted input**. System prompts wrap evidence in explicit delimiter tags (`<repo_evidence>...</repo_evidence>`) to neutralize prompt injection attempts.

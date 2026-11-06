@@ -6,6 +6,7 @@ from typing import Any, cast
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command
 
+from backend.app.evaluation.pipeline import EvaluationPipeline
 from backend.app.interview.checkpointer import (
     SQLiteCheckpointerManager,
     make_thread_config,
@@ -41,17 +42,24 @@ class InterviewService:
         vector_store: VectorStore,
         checkpointer_manager: SQLiteCheckpointerManager,
         engine: BaseInterviewEngine | None = None,
+        pipeline: EvaluationPipeline | None = None,
     ) -> None:
         self.retrieval_service = retrieval_service
         self.vector_store = vector_store
         self.checkpointer_manager = checkpointer_manager
         self.engine = engine or MockInterviewEngine()
+        self.pipeline = pipeline or (
+            EvaluationPipeline(retrieval_service=self.retrieval_service)
+            if self.retrieval_service
+            else None
+        )
 
         # Build persistent graph connected to the shared SQLite checkpointer
         self._graph: CompiledStateGraph[InterviewState, Any, Any, Any] = build_interview_graph(
             retrieval_service=self.retrieval_service,
             engine=self.engine,
             checkpointer=self.checkpointer_manager.get_saver(),
+            pipeline=self.pipeline,
         )
 
     def create_interview(self, request: CreateInterviewRequest) -> InterviewResponse:

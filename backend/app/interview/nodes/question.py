@@ -4,9 +4,13 @@ from typing import Any
 
 from langchain_core.runnables.config import RunnableConfig
 
+from backend.app.evaluation.models import EnhancedEvaluationResult
 from backend.app.interview.engine.base import BaseInterviewEngine
 from backend.app.interview.engine.mock import MockInterviewEngine
-from backend.app.interview.engine.models import ContextChunkRef
+from backend.app.interview.engine.models import (
+    AnswerEvaluationResult,
+    ContextChunkRef,
+)
 from backend.app.interview.state import InterviewState, now_iso
 
 
@@ -50,9 +54,21 @@ def node_generate_question(
     ]
 
     is_follow_up = state.get("follow_up_count", 0) > 0
-    previous_answer = None
+    previous_answer: str | None = None
+    previous_evaluation: AnswerEvaluationResult | None = None
+
     if is_follow_up and state.get("turns"):
-        previous_answer = state["turns"][-1].get("candidate_answer")
+        last_turn = state["turns"][-1]
+        previous_answer = last_turn.get("candidate_answer")
+        raw_eval = last_turn.get("evaluation") or state.get("latest_evaluation")
+        if raw_eval and isinstance(raw_eval, dict):
+            try:
+                previous_evaluation = EnhancedEvaluationResult.model_validate(raw_eval)
+            except Exception:
+                try:
+                    previous_evaluation = AnswerEvaluationResult.model_validate(raw_eval)
+                except Exception:
+                    previous_evaluation = None
 
     turn_idx = state.get("current_turn", 0)
     topic = state.get("current_topic") or f"Component {turn_idx + 1}"
@@ -66,6 +82,7 @@ def node_generate_question(
         difficulty="medium",
         is_follow_up=is_follow_up,
         previous_answer=previous_answer,
+        previous_evaluation=previous_evaluation,
     )
 
     return {

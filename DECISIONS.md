@@ -252,3 +252,34 @@ Adopt **Option 3: `BaseInterviewEngine` abstraction with a deterministic `MockIn
 - **Positive:** 100% offline development and sub-second test execution; zero external dependencies or API keys required for Phase 3; structured Pydantic schemas enforce type-safety across engine boundaries.
 - **Negative / Risks:** Mock engine responses rely on heuristic keyword/symbol matching rather than nuanced semantic understanding.
 - **Mitigation:** Comprehensive test coverage verifies both grounded context responses and empty-retrieval fallbacks. The engine contract matches the prompt interface required for real LLMs in Phase 4.
+
+---
+
+### ADR-010: Evidence-Based Fact-Checking Architecture, Claim Verdict Taxonomy, Citation Provenance, and Adaptive Probing
+
+- **Status:** Accepted
+- **Date:** 2026-11-06
+- **Author(s):** Antigravity AI & Core Team
+
+#### Context & Problem Statement
+Evaluating candidate responses during technical interviews requires objective verification against codebase reality. Naive single-prompt LLM evaluation suffers from hallucination, conflates missing retrieval evidence with candidate falsehoods, fabricates non-existent file paths and line ranges, and risks unbounded follow-up loops. To maintain architectural integrity and candidate trust, GrillMe requires a robust fact-checking evaluator that grounds claims in actual repository evidence without hallucination.
+
+#### Considered Options
+1. **Monolithic Single-Prompt LLM Evaluation:** Submit candidate answers, retrieved chunks, and scoring rubrics directly to an LLM in a single pass. High risk of hallucinated citations, conflating absence of evidence with factual contradictions, and non-deterministic scoring drift.
+2. **Strict Binary AST / Regex Verifier:** Parse candidate claims into programmatic assertions and query the AST. Highly brittle, fails on conceptual explanations, design rationale, or high-level architecture trade-offs.
+3. **Decomposed Multi-Stage Fact-Checking Architecture:** Separate claim extraction, targeted RAG retrieval, verdict classification across a structured 4-outcome taxonomy, strict citation provenance, multi-dimensional scoring (1–5 scale), and budget-bounded adaptive follow-up probing.
+
+#### Decision & Rationale
+Adopt **Option 3: Decomposed Multi-Stage Fact-Checking Architecture**.
+- **Structured Verdict Taxonomy:** Classify assertions into `CORROBORATED`, `CONTRADICTED`, `UNVERIFIED_INSUFFICIENT_EVIDENCE`, and `GENERAL_KNOWLEDGE`.
+- **Missing Evidence is NOT Contradiction:** When repository evidence is absent or incomplete, claims are classified as `UNVERIFIED_INSUFFICIENT_EVIDENCE`. Absence of evidence is never equated with contradiction.
+- **Strict Citation Provenance:** `EvidenceCitation` records require genuine file provenance (`file_path`, `start_line`, `end_line`, and `snippet`). Citations are strictly constructed from actual retrieved chunks; zero citations or discrepancies are fabricated on empty retrieval.
+- **Decoupled Evaluation Pipeline:** `EvaluationPipeline` connects the Phase 2 `RetrievalService` with the `FactCheckingEvaluator`, enforcing repository isolation (`repo_id`) and isolating retrieval logic from verification logic.
+- **Backward Compatibility:** `EnhancedEvaluationResult` preserves all legacy fields of `AnswerEvaluationResult` (`feedback`, `correctness`, `strengths`, `weaknesses`, `suggested_improvements`, `should_follow_up`), preventing breaking changes across existing API routes or session serialization.
+- **Adaptive Probing with Budget Guards:** Follow-up probes are triggered only by explicit contradictions or severe inaccuracies (`technical_accuracy.score < 3.0`). When evidence is unverified, `technical_accuracy.score` defaults to 3.5 to prevent unnecessary follow-up probing. All follow-ups are strictly capped by `max_follow_ups` per topic and `max_turns` overall.
+- **Offline Deterministic Testing:** Provide `FactCheckingEvaluator` and `MockEvaluator` implementations allowing full test suite execution in under 1 second without external paid LLM credentials.
+
+#### Consequences & Trade-offs
+- **Positive:** Zero hallucination of evidence or file paths; clear separation between candidate falsehoods and unindexed code; deterministic testing; resilient against prompt injection via `<candidate_answer>` and `<repo_evidence>` delimiters; clean compatibility with existing Phase 3 graph and API.
+- **Negative / Risks:** More structured boilerplate and Pydantic schemas; deterministic heuristic evaluator relies on known contradiction patterns until external cloud LLM providers are connected.
+- **Mitigation:** The `BaseEvaluator` abstraction ensures that cloud LLM providers (OpenAI, Anthropic, Gemini) can be connected seamlessly without modifying graph nodes, pipeline contracts, or state schemas.

@@ -28,19 +28,51 @@ class MockInterviewEngine(BaseInterviewEngine):
         previous_evaluation: AnswerEvaluationResult | None = None,
     ) -> GeneratedQuestion:
         """Generate a deterministic technical question grounded in retrieved code."""
+        rubric_criteria: list[str] = []
+        rubric_key_points: list[str] = []
+
         if is_follow_up:
-            follow_up_prompt = (
-                f"Following up on your answer regarding '{topic}': you discussed the main logic, "
-                f"but how does this component handle error recovery, edge cases, and unexpected "
-                f"inputs in '{repo_id}'?"
-            )
+            rubric_criteria = [
+                f"Explanation of error boundaries in {topic}",
+                "Identification of failure modes and exceptions",
+                "Defensive coding practices",
+            ]
+            rubric_key_points = ["error handling", "edge cases", "resilience"]
+
+            # Adapt follow-up to factual discrepancies or gaps in previous evaluation
+            discrepancies = getattr(previous_evaluation, "discrepancies", None)
+            if discrepancies:
+                disc = discrepancies[0]
+                claimed = disc.claimed_assertion
+                citation_fp = (
+                    disc.evidence_citations[0].file_path
+                    if disc.evidence_citations
+                    else "the repository code"
+                )
+                follow_up_prompt = (
+                    f"In your previous response on '{topic}', you mentioned that '{claimed}'. "
+                    f"Looking at `{citation_fp}`, how does the actual implementation handle this, "
+                    f"and what are the architectural trade-offs?"
+                )
+                rubric_key_points.append(citation_fp)
+                rubric_criteria.insert(0, f"Clarification of {claimed}")
+            elif previous_evaluation is not None and previous_evaluation.weaknesses:
+                weakness = previous_evaluation.weaknesses[0]
+                follow_up_prompt = (
+                    f"Following up on your answer regarding '{topic}': {weakness} "
+                    f"How does this component address concurrency, failure modes, "
+                    f"and edge cases in '{repo_id}'?"
+                )
+            else:
+                follow_up_prompt = (
+                    f"Following up on your answer regarding '{topic}': you discussed the "
+                    f"main logic, but how does this component handle error recovery, "
+                    f"edge cases, and unexpected inputs in '{repo_id}'?"
+                )
+
             rubric = EvaluationRubric(
-                criteria=[
-                    f"Explanation of error boundaries in {topic}",
-                    "Identification of failure modes and exceptions",
-                    "Defensive coding practices",
-                ],
-                key_points=["error handling", "edge cases", "resilience"],
+                criteria=rubric_criteria,
+                key_points=rubric_key_points,
                 max_score=10.0,
             )
             return GeneratedQuestion(
@@ -56,8 +88,8 @@ class MockInterviewEngine(BaseInterviewEngine):
 
         # Primary question generation
         question_text = ""
-        rubric_criteria: list[str] = []
-        rubric_key_points: list[str] = []
+        rubric_criteria = []
+        rubric_key_points = []
 
         if context_chunks:
             # Select chunk based on turn_index to vary questions across turns
