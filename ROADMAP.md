@@ -131,24 +131,29 @@ Continuous Workstream: Evaluation, Benchmarking & Experiments
 
 ## Phase 3: LangGraph Interview State Machine & Orchestrator
 
-- **Status:** *Not Started*
+- **Status:** *Completed*
 - **Objective:** Implement the stateful interview controller using LangGraph to govern interview stages, pacing, topic progression, and turn management, featuring SQLite-backed persistence to support pause/checkpoint/resume cycles across server restarts.
 - **Implementation Tasks:**
-  - Define the `InterviewState` schema (tracking session ID, thread ID, repo profile, topic list, turn index, conversation history, and evaluations).
-  - Implement `initialize_interview` node to generate 3–5 core technical topics from the repo profile.
-  - Implement `generate_question` node to formulate targeted questions grounded in retrieved code.
-  - Configure the **SQLite-backed checkpointer** (verifying the exact LangGraph checkpointer package and API for the installed version) to persist graph execution state across turns and process restarts.
-  - Keep graph checkpoints separate from relational session metadata. (Reserve `MemorySaver` solely for isolated unit tests).
-  - Implement pause/interrupt boundary: persist state to SQLite checkpointer and yield control to API.
-  - Implement resume transition: accept candidate answer from API, load checkpointed state, and resume graph execution.
-  - Implement state transition conditional edges (deciding whether to probe deeper on a topic or advance).
-  - Implement turn limit guards and wrap-up transition.
+  - Define the `InterviewState` schema (tracking session ID, thread ID, repo profile, topic list, turn index, conversation history, and evaluations). (Completed in Batch B)
+  - Implement `BaseInterviewEngine` abstraction with structured Pydantic schemas and deterministic `MockInterviewEngine` for offline tests. (Completed in Batch C)
+  - Implement `retrieve_context` node integrated with Phase 2 `RetrievalService` for repository-scoped context retrieval. (Completed in Batch C)
+  - Implement `generate_question` node grounded in code chunks with rubric and duplicate prevention. (Completed in Batch C)
+  - Configure the **SQLite-backed checkpointer** (`SqliteSaver`) to persist graph execution state across turns and process restarts. (Completed in Batch B)
+  - Implement pause/interrupt boundary: persist state to SQLite checkpointer via `interrupt()` and yield control to API. (Completed in Batch B)
+  - Implement resume transition: accept candidate answer from API via `Command(resume=...)`, reload state, and resume graph execution. (Completed in Batch B & C)
+  - Implement `evaluate_answer` node scoring technical accuracy, codebase grounding, and reasoning on a 0–10 scale. (Completed in Batch C)
+  - Implement state transition conditional edges (`route_progression`) handling follow-up probing and enforcing `max_follow_ups`. (Completed in Batch C)
+  - Implement turn limit guards and wrap-up transition (`finalize_report`). (Completed in Batch C)
+  - Implement FastAPI REST routes and session lifecycle under `/api/interviews` (`POST /`, `GET /{id}`, `POST /{id}/answer`, `POST /{id}/cancel`, `POST /{id}/resume`). (Completed in Batch D)
 - **Expected Deliverables:**
-  - Module: `src/grillme/orchestrator/` (or `backend/app/orchestrator/`) with compiled LangGraph workflow and SQLite checkpointer integration.
-  - Concrete automated pause/resume test simulating candidate turns over multiple HTTP-style interruptions and server restarts.
+  - Module: `backend/app/interview/` containing `state.py`, `models.py`, `exceptions.py`, `checkpointer.py`, `graph.py`, `engine/`, `nodes/`, `services/`, and `dependencies.py`.
+  - Route module: `backend/app/api/routes/interview.py` with FastAPI endpoints.
+  - Concrete automated pause/resume tests verifying interrupt, SQLite state persistence across process restarts, thread isolation, and follow-up enforcement (`tests/test_interview_state.py`, `tests/test_interview_nodes.py`, `tests/test_interview_api.py`).
 - **Verification Criteria:**
-  - **Pause/Resume Test with SQLite Checkpointer Passes:** Test explicitly verifies that the graph halts after generating a question, successfully persists checkpointed state in SQLite, reloads state when a candidate answer is delivered, and resumes execution seamlessly to evaluation.
-  - State survives simulated process restart without data corruption.
+  - **Pause/Resume Test with SQLite Checkpointer Passes:** Test explicitly verifies that the graph halts after generating a question, successfully persists checkpointed state in SQLite, reloads state when a candidate answer is delivered, and resumes execution seamlessly to evaluation. Verified.
+  - State survives simulated process restart without data corruption. Verified.
+  - Follow-up probing is capped at `max_follow_ups` and completes at `max_turns`. Verified.
+  - REST API routes under `/api/interviews/*` pass all integration tests. Verified.
 
 ---
 

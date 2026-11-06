@@ -15,9 +15,7 @@ class Settings(BaseSettings):
     # Project metadata
     project_name: str = "GrillMe Backend API"
     version: str = "0.1.0"
-    description: str = (
-        "AI-powered mock technical interviewer for a developer's own GitHub projects"
-    )
+    description: str = "AI-powered mock technical interviewer for a developer's own GitHub projects"
 
     # Runtime environment
     environment: str = "development"
@@ -49,6 +47,11 @@ class Settings(BaseSettings):
     embedding_dimension: int = 384
     embedding_batch_size: int = 64
     retrieval_default_top_k: int = 5
+
+    # Interview & LangGraph Checkpointer Configuration
+    checkpoint_db_path: str = "data/checkpoints/interviews.sqlite"
+    interview_default_max_turns: int = 5
+    interview_max_follow_ups: int = 2
 
 
 settings = Settings()

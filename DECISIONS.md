@@ -225,3 +225,30 @@ Adopt **local ONNX-based all-MiniLM-L6-v2** as the primary embedding model, abst
 - **Positive:** 100% offline and free; zero API keys required; 384-dimensional vectors keep Chroma storage light; idempotent upsert prevents duplicate vectors.
 - **Negative / Risks:** 384 dimensions have lower capacity than larger models (e.g. 1536-dim text-embedding-3-large), but benchmark Recall@1 achieved 100% on codebase queries.
 - **Mitigation:** Prepending file path and symbol names to the embedded text ensures precise lexical-semantic alignment. Alternative embedding providers can be plugged into `BaseEmbeddingProvider` at any time.
+
+---
+
+### ADR-009: Interview Engine Abstraction (`BaseInterviewEngine`), Mock Provider, and Deferred LLM API Integration
+
+- **Status:** Accepted
+- **Date:** 2026-11-06
+- **Author(s):** Antigravity AI & Core Team
+
+#### Context & Problem Statement
+The LangGraph interview state machine requires logic to generate questions grounded in repository code, score candidate answers against multi-dimensional rubrics (0–10 scale), and compile structured reports. During local development, automated testing, and CI/CD pipelines, external paid LLM credentials (e.g., OpenAI, Anthropic, Gemini) are not always available or desirable, and network latency could make automated tests flaky.
+
+#### Considered Options
+1. **Direct Cloud LLM Client Integration in Phase 3:** Hardcode OpenAI/Anthropic/Gemini SDK calls into the nodes. Fails without active paid API keys and makes tests slow and non-deterministic.
+2. **Procedural In-Line Heuristics:** Hardcode static question templates directly in node functions. Limits extensibility and tightly couples graph execution to a single mock implementation.
+3. **Engine Abstraction Layer (`BaseInterviewEngine`) with Deterministic `MockInterviewEngine`:** Define structured Pydantic contracts (`GeneratedQuestion`, `AnswerEvaluationResult`, `FinalReportResult`) on an abstract base class. Provide `MockInterviewEngine` as a deterministic, offline implementation for development and testing, deferring external LLM provider adapters to Phase 4 / Phase 5.
+
+#### Decision & Rationale
+Adopt **Option 3: `BaseInterviewEngine` abstraction with a deterministic `MockInterviewEngine`**.
+- Graph nodes (`node_generate_question`, `node_evaluate_answer`, `node_finalize_report`) depend strictly on `BaseInterviewEngine`.
+- `MockInterviewEngine` deterministically extracts symbol names and file paths from retrieved chunks, avoids duplicate questions, scores answers on a 0–10 scale across technical accuracy, codebase grounding, and reasoning depth, and enforces `max_follow_ups`.
+- Production LLM providers can be implemented as interchangeable adapters conforming to `BaseInterviewEngine` without altering graph structure or state management.
+
+#### Consequences & Trade-offs
+- **Positive:** 100% offline development and sub-second test execution; zero external dependencies or API keys required for Phase 3; structured Pydantic schemas enforce type-safety across engine boundaries.
+- **Negative / Risks:** Mock engine responses rely on heuristic keyword/symbol matching rather than nuanced semantic understanding.
+- **Mitigation:** Comprehensive test coverage verifies both grounded context responses and empty-retrieval fallbacks. The engine contract matches the prompt interface required for real LLMs in Phase 4.

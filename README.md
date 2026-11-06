@@ -55,6 +55,7 @@ D:\grillme\
 │       │       ├── __init__.py
 │       │       ├── health.py     # Health check route (/health & /api/health)
 │       │       ├── ingestion.py  # Repository ingestion endpoint (/api/ingest)
+│       │       ├── interview.py  # Interview lifecycle endpoints (/api/interviews/*)
 │       │       └── rag.py        # RAG endpoints (/api/rag/*)
 │       ├── ingestion/            # Ingestion & parsing pipeline
 │       │   ├── __init__.py
@@ -68,6 +69,30 @@ D:\grillme\
 │       │       ├── python_parser.py # Python AST parser (functions, classes, methods)
 │       │       ├── js_ts_parser.py  # JS/TS Tree-sitter parser
 │       │       └── fallback_text.py # Sliding-window text chunker
+│       ├── interview/            # LangGraph interview orchestration & checkpointer
+│       │   ├── __init__.py
+│       │   ├── checkpointer.py   # SQLiteSaver checkpointer lifecycle & thread config
+│       │   ├── dependencies.py   # FastAPI dependency providers
+│       │   ├── exceptions.py     # InterviewError, InterviewNotFoundError, etc.
+│       │   ├── graph.py          # StateGraph compilation & interrupt/resume wiring
+│       │   ├── models.py         # Request/response schemas (CreateInterviewRequest, etc.)
+│       │   ├── state.py          # InterviewState schema & factory
+│       │   ├── engine/           # Engine abstraction & mock implementation
+│       │   │   ├── __init__.py
+│       │   │   ├── base.py       # BaseInterviewEngine
+│       │   │   ├── mock.py       # Deterministic MockInterviewEngine
+│       │   │   └── models.py     # GeneratedQuestion, AnswerEvaluationResult, FinalReportResult
+│       │   ├── nodes/            # LangGraph modular nodes
+│       │   │   ├── __init__.py
+│       │   │   ├── answer.py     # Candidate answer interrupt node
+│       │   │   ├── context.py    # RAG context retrieval node
+│       │   │   ├── evaluation.py # Answer evaluation node
+│       │   │   ├── finalization.py # Final report compilation node
+│       │   │   ├── progression.py # Routing & follow-up progression rules
+│       │   │   └── question.py   # Question formulation node
+│       │   └── services/         # Orchestration service layer
+│       │       ├── __init__.py
+│       │       └── interview_service.py # High-level interview session coordinator
 │       └── rag/                  # RAG & ChromaDB subsystem
 │           ├── __init__.py
 │           ├── models.py         # SearchRequest, SearchResponse, QueryResult, IndexRequest
@@ -89,7 +114,7 @@ D:\grillme\
 │               └── retrieval_service.py # Repository-scoped semantic search
 ├── benchmarks/                   # RAG evaluation benchmarks
 │   └── retrieval_benchmark.py    # Recall@k and MRR benchmark runner
-└── tests/                        # Automated test suite (52 tests)
+└── tests/                        # Automated test suite (97 tests)
     ├── __init__.py
     ├── conftest.py               # TestClient fixtures
     ├── test_health.py            # Health and root endpoint tests
@@ -102,7 +127,10 @@ D:\grillme\
     ├── test_rag_embeddings.py    # Mock and ONNX embedding provider tests
     ├── test_rag_vector_store.py  # Chroma CRUD, deterministic IDs & isolation tests
     ├── test_rag_services.py      # IndexingService and RetrievalService tests
-    └── test_rag_api.py           # /api/rag/* endpoint tests
+    ├── test_rag_api.py           # /api/rag/* endpoint tests
+    ├── test_interview_state.py   # InterviewState & SQLite persistence reconstruction tests
+    ├── test_interview_nodes.py   # Engine, context retrieval, rubric & follow-up tests
+    └── test_interview_api.py     # /api/interviews/* REST API integration tests
 ```
 
 ---
@@ -289,6 +317,120 @@ Response:
 ```bash
 curl -X DELETE "http://127.0.0.1:8000/api/rag/repository?repo_id=fastapi/fastapi"
 ```
+
+---
+
+## Technical Interview API Usage (`/api/interviews/*`)
+
+The interview state machine is governed by LangGraph and backed by persistent SQLite checkpoints.
+
+### 1. Create and Start Interview (`POST /api/interviews`)
+Initializes the LangGraph state machine, verifies repository indexing, retrieves initial codebase context, and generates the first question:
+```bash
+curl -X POST http://127.0.0.1:8000/api/interviews \
+  -H "Content-Type: application/json" \
+  -d '{
+    "repo_id": "fastapi/fastapi",
+    "max_turns": 3,
+    "max_follow_ups": 1,
+    "candidate_id": "candidate_jane",
+    "initial_topic": "Dependency Injection"
+  }'
+```
+
+Response (`201 Created`):
+```json
+{
+  "interview_id": "int_9a8b7c6d5e4f",
+  "repo_id": "fastapi/fastapi",
+  "status": "waiting_for_answer",
+  "current_turn": 0,
+  "max_turns": 3,
+  "total_turns": 3,
+  "current_topic": "Dependency Injection",
+  "current_question": "In `fastapi/params.py`, examine `Depends`. Explain its core responsibility, architectural trade-offs, and how it integrates with the rest of 'fastapi/fastapi'.",
+  "turns": [],
+  "latest_evaluation": null,
+  "final_report": null,
+  "overall_score": null,
+  "created_at": "2026-11-06T10:00:00Z",
+  "updated_at": "2026-11-06T10:00:00Z"
+}
+```
+
+### 2. Inspect Active Interview State (`GET /api/interviews/{interview_id}`)
+Fetches the current progress, current question, turn history, and completed report:
+```bash
+curl -X GET http://127.0.0.1:8000/api/interviews/int_9a8b7c6d5e4f
+```
+
+### 3. Submit Candidate Answer (`POST /api/interviews/{interview_id}/answer`)
+Resumes the LangGraph thread, scores the answer across technical accuracy, codebase grounding, and reasoning depth, then advances to a follow-up, next question, or final report:
+```bash
+curl -X POST http://127.0.0.1:8000/api/interviews/int_9a8b7c6d5e4f/answer \
+  -H "Content-Type: application/json" \
+  -d '{
+    "answer": "Depends in fastapi/params.py encapsulates dependency sub-graphs, ensuring shared state resolution and clean lifecycle management across endpoint calls."
+  }'
+```
+
+Response (`200 OK`):
+```json
+{
+  "interview_id": "int_9a8b7c6d5e4f",
+  "repo_id": "fastapi/fastapi",
+  "status": "waiting_for_answer",
+  "current_turn": 1,
+  "max_turns": 3,
+  "total_turns": 3,
+  "current_topic": "Data Models & State Management",
+  "current_question": "In `fastapi/routing.py`, examine how APIRoute compiles request handlers...",
+  "turns": [
+    {
+      "turn_index": 0,
+      "topic": "Dependency Injection",
+      "question": "In `fastapi/params.py`, examine `Depends`...",
+      "candidate_answer": "Depends in fastapi/params.py...",
+      "score": 8.5,
+      "feedback": "Solid explanation showing good familiarity with repository architecture.",
+      "is_follow_up": false
+    }
+  ],
+  "latest_evaluation": {
+    "technical_accuracy": 8.5,
+    "codebase_grounding": 8.5,
+    "reasoning_and_depth": 8.0,
+    "overall_score": 8.5,
+    "correctness": true,
+    "should_follow_up": false
+  },
+  "final_report": null,
+  "overall_score": null,
+  "created_at": "2026-11-06T10:00:00Z",
+  "updated_at": "2026-11-06T10:01:30Z"
+}
+```
+
+### 4. Cancel Interview (`POST /api/interviews/{interview_id}/cancel`)
+Marks the interview as cancelled and prevents further answer submissions:
+```bash
+curl -X POST http://127.0.0.1:8000/api/interviews/int_9a8b7c6d5e4f/cancel
+```
+
+### 5. Reconnect / Resume (`POST /api/interviews/{interview_id}/resume`)
+Allows a disconnected candidate or UI to recover the active session without submitting an empty answer:
+```bash
+curl -X POST http://127.0.0.1:8000/api/interviews/int_9a8b7c6d5e4f/resume
+```
+
+---
+
+## Interview Lifecycle & Persistence Architecture
+
+- **Human-in-the-Loop Interrupts:** LangGraph pauses execution inside `await_answer` with status `"waiting_for_answer"`. The server processes other requests with zero CPU overhead.
+- **SQLite Checkpointing:** Graph state is persisted to `data/checkpoints/interviews.sqlite` under thread ID `interview_id`. The interview survives server restarts and crashes.
+- **Strict Idempotency:** Answers can only be submitted when an interview is in `waiting_for_answer` status at the `await_answer` interrupt boundary. Completed and cancelled sessions reject new answers with `409 Conflict`.
+- **Deterministic Mock Engine (Phase 3):** Uses `MockInterviewEngine` to ground questions in actual code chunks, avoid repeated questions, score answers on a 0–10 scale, and enforce follow-up limits without requiring external paid LLM keys. Real LLM prompting will be connected in Phase 4.
 
 ---
 

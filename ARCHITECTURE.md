@@ -214,48 +214,62 @@ stateDiagram-v2
 
 ### 5.1 The Pause, Checkpoint, and Resume Lifecycle
 Because technical interviews are interactive human-in-the-loop conversations over HTTP, the execution graph cannot run synchronously in a single request. GrillMe relies on LangGraph's checkpointer:
-1. **Pause & Checkpoint:** When the graph finishes `GenerateQuestion`, it yields the question and pauses at an interrupt boundary. LangGraph checkpoints the complete `InterviewState` into the SQLite checkpointer keyed by `session_id` and `thread_id`. Execution halts, and the generated question is returned to the client.
+1. **Pause & Checkpoint:** When the graph finishes `GenerateQuestion`, it enters `await_answer` and pauses at an interrupt boundary (`interrupt(...)`). LangGraph checkpoints the complete `InterviewState` into the SQLite checkpointer (`SqliteSaver` in `langgraph-checkpoint-sqlite`) keyed by `thread_id=interview_id`. Execution halts, and the generated question is returned to the client (`status="waiting_for_answer"`).
 2. **Waiting State:** The backend API remains completely idle and non-blocking between candidate turns. No active threads or processes wait in memory.
-3. **Resume & Transition:** When the candidate submits an answer via `POST /api/interviews/{session_id}/message`, the API loads the checkpointed state from SQLite using `thread_id`, injects `candidate_answer`, and calls the graph to resume execution. The graph continues directly to `RetrieveEvidence` and `EvaluateResponse`.
+3. **Resume & Transition:** When the candidate submits an answer via `POST /api/interviews/{interview_id}/answer`, the API resumes execution with `Command(resume=answer)`. The graph wakes up directly inside `await_answer`, records the response, evaluates it across 3 dimensions via `evaluate_answer`, updates the turn history, and evaluates progression edges.
 
 ### 5.2 SQLite Checkpointer vs. Session Data Architecture
 GrillMe cleanly distinguishes between graph state checkpointing and application session data:
-- **LangGraph SQLite Checkpointer:** Responsible solely for graph execution state (nodes visited, graph variables, pending interrupts, state transitions).
-  - *Implementation Caveat:* The implementation must use the appropriate LangGraph checkpointer package and API for the installed version (e.g., verify whether the current LangGraph release provides `SqliteSaver` in `langgraph.checkpoint.sqlite` or a companion package, rather than assuming an API name without verification during implementation).
-  - *Role of MemorySaver:* `MemorySaver` is non-persistent and will lose all progress if the server restarts. It may only be used for small, isolated unit test experiments; SQLite persistence is the planned primary mechanism for local development.
-- **Relational Session Database (SQLite via SQLAlchemy/SQLModel):** Responsible for domain-level application entities: interview session metadata (user, repo URL, start/end time, overall status), chat message logs, and the finalized structured performance report.
+- **LangGraph SQLite Checkpointer (`data/checkpoints/interviews.sqlite`):** Powered by `langgraph-checkpoint-sqlite>=3.1.0` (`SqliteSaver`). Persists graph execution state (visited nodes, state variables, pending interrupts, turn history) with WAL journal mode.
+- **Service & API Layer (`InterviewService`):** Exposes high-level operations (`create_interview`, `get_interview`, `submit_answer`, `cancel_interview`, `resume_interview`) via FastAPI routes under `/api/interviews`.
+- **Engine Abstraction (`BaseInterviewEngine`):** Abstract base class decoupling graph orchestration from LLM providers. Phase 3 provides deterministic `MockInterviewEngine` for offline test suites; Phase 4 will connect production LLM providers.
 
-### 5.3 Interview State Schema (`InterviewState`)
+### 5.3 Implemented Interview State Schema (`InterviewState`)
 ```python
-# Conceptual state definition
-from typing import TypedDict, List, Dict, Optional, Any
+from typing import Any, Literal, TypedDict
 
-class EvaluationRecord(TypedDict):
+InterviewStatus = Literal[
+    "created",
+    "in_progress",
+    "waiting_for_answer",
+    "completed",
+    "cancelled",
+]
+
+class InterviewTurn(TypedDict, total=False):
     turn_index: int
     topic: str
+    context_chunks: list[dict[str, Any]]
     question: str
-    candidate_answer: str
-    retrieved_evidence: List[str]
-    score: float # 1.0 to 5.0
-    feedback: str
-    fact_check_notes: str
+    rubric: dict[str, Any]
+    candidate_answer: str | None
+    evaluation: dict[str, Any] | None
+    is_follow_up: bool
+    follow_up_for_turn: int | None
+    created_at: str
+    answered_at: str | None
 
 class InterviewState(TypedDict):
-    session_id: str
-    repo_url: str
-    repo_summary: str
-    topics: List[str]             # e.g., ["Architecture", "Auth", "Database", "Scalability"]
-    current_topic_index: int
-    turns_completed: int
+    interview_id: str
+    repo_id: str
+    candidate_id: str | None
+    status: InterviewStatus
+    current_turn: int
     max_turns: int
-    conversation_history: List[Dict[str, str]]
-    last_question: str
-    candidate_answer: str
-    retrieved_evidence: List[str]
-    evaluations: List[EvaluationRecord]
-    needs_follow_up: bool
-    follow_up_count_current_topic: int
-    final_report: Optional[Dict[str, Any]]
+    current_topic: str | None
+    follow_up_count: int
+    max_follow_ups: int
+    current_context: list[dict[str, Any]]
+    current_question: str | None
+    current_rubric: dict[str, Any] | None
+    latest_answer: str | None
+    latest_evaluation: dict[str, Any] | None
+    turns: list[InterviewTurn]
+    overall_score: float | None
+    summary_report: dict[str, Any] | None
+    error: str | None
+    created_at: str
+    updated_at: str
 ```
 
 ---
