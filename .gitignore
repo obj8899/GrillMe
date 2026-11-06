@@ -60,6 +60,11 @@ temp_repos/
 cloned_repos/
 tmp/
 
+# Local Vector Database & Persistent Storage
+data/
+data/chroma/
+*.onnx
+
 # Raw / Processed Corpus & Benchmark Artifacts (Protect evaluation data)
 benchmarks/corpus/
 benchmarks/results/

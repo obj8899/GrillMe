@@ -75,7 +75,7 @@ class CodeChunk(BaseModel):
     repo_owner: str = Field(..., description="Repository owner")
     repo_name: str = Field(..., description="Repository name")
     repo_url: str = Field(..., description="Repository URL")
-    branch_or_commit: str | None = Field(None, description="Branch or commit SHA")
+    branch_or_commit: str | None = Field(default=None, description="Branch or commit SHA")
     file_path: str = Field(..., description="Relative file path from repository root")
     language: str = Field(..., description="Language identifier (e.g. 'python', 'typescript')")
     content: str = Field(..., description="Code or text content of this chunk")

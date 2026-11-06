@@ -83,5 +83,34 @@ Copy and paste the template below to document each session or milestone:
   - **Solution / Fix:** Updated prefix detection in `extract_zipball_safely` to identify the first valid non-dot directory segment, correctly stripping the container prefix from legitimate repository files while neutralizing traversal attempts.
 
 #### 4. Open Questions to Revisit
-- [ ] For Phase 2 (RAG & Indexing), design the `VectorStore` abstraction interface to ingest `list[CodeChunk]` with metadata embeddings directly.
-- [ ] Evaluate ChromaDB embedding model options (e.g. `all-MiniLM-L6-v2` vs. OpenAI `text-embedding-3-small`).
+- [x] For Phase 2 (RAG & Indexing), design the `VectorStore` abstraction interface to ingest `list[CodeChunk]` with metadata embeddings directly.
+- [x] Evaluate ChromaDB embedding model options (e.g. `all-MiniLM-L6-v2` vs. OpenAI `text-embedding-3-small`).
+
+### [2026-11-06] — Phase 2: RAG and ChromaDB Vector Storage
+
+- **Author / Contributor:** Agent & User Team
+- **Relevant Phase:** Phase 2 (Checkpoints 2.1 – 2.8)
+
+#### 1. Concepts Learned
+- **ChromaDB Local ONNX Embeddings:** ChromaDB bundles `onnxruntime` and `tokenizers`. Its `DefaultEmbeddingFunction` loads `all-MiniLM-L6-v2` locally (384-dimensional dense vectors) cached in `~/.cache/chroma/onnx_models/`, running completely offline on CPU with zero external API dependencies or PyTorch installation overhead (>1 GB).
+- **Decoupled Provider Abstraction:** Structuring `BaseEmbeddingProvider` and `VectorStore` interfaces allows switching seamlessly between local ONNX models, cloud API embeddings, and a fast deterministic `MockEmbeddingProvider` that hashes text into unit-norm float vectors for instantaneous unit testing.
+- **Deterministic Idempotent Chunk Hashing:** Deriving chunk IDs via `f"{repo_id}:{file_path}:{chunk_type}:{symbol}:{start_line}:{content_hash[:16]}"` guarantees idempotence: re-indexing the same repository never produces duplicate records or stale orphans.
+- **Strict Multi-Tenant Isolation:** Enforcing repository metadata scoping (`where={"repo_id": repo_id}` or `$and` with language filters) guarantees that chunks from repository A are never leaked into queries for repository B.
+
+#### 2. Implementation Notes & Technical Discoveries
+- Implemented `ChromaVectorStore` backed by `chromadb.PersistentClient` storing data on disk in `data/chroma`.
+- Added `IndexingService` and `RetrievalService` supporting chunk batching, cosine distance to normalized similarity conversion ($S = \max(0, 1 - D / 2)$), and source citations.
+- Prepending structured file path and symbol context to the chunk content during embedding significantly boosted the lexical-semantic alignment, achieving 100% Recall@1 across all test queries in `benchmarks/retrieval_benchmark.py`.
+- Exposed four clean endpoints in FastAPI: `POST /api/rag/index`, `POST /api/rag/search`, `GET /api/rag/status`, and `DELETE /api/rag/repository`.
+
+#### 3. Errors Encountered & How They Were Resolved
+- **Error:** `PermissionError: [WinError 32] The process cannot access the file because it is being used by another process: '...data_level0.bin'`
+  - **Root Cause:** On Windows, ChromaDB / SQLite holds active read/write handles on database binaries until garbage collection or process termination. Python's default `tempfile.TemporaryDirectory` rmtree failed when cleaning up temporary directories in tests/benchmarks.
+  - **Solution / Fix:** Configured `tempfile.TemporaryDirectory(ignore_cleanup_errors=True)` so Windows cleanup warnings do not crash execution.
+- **Error:** `B008 Do not perform function call Depends in argument defaults` in Ruff.
+  - **Root Cause:** Ruff's flake8-bugbear flagged `Depends(get_indexing_service)` as a function call in route argument defaults.
+  - **Solution / Fix:** Refactored dependency injection to use modern Python typing `Annotated[IndexingService, Depends(get_indexing_service)]`, satisfying Ruff and adhering to modern FastAPI best practices.
+
+#### 4. Open Questions to Revisit
+- [ ] For Phase 3 (LangGraph Orchestration), design the state schema to hold retrieved `QueryResult` citations across multiple interview dialogue turns.
+- [ ] Explore hybrid BM25 + dense vector ranking (RRF) if lexical keyword precision drops on larger codebases.

@@ -42,5 +42,13 @@ class Settings(BaseSettings):
     chunk_size_lines: int = 50
     chunk_overlap_lines: int = 10
 
+    # RAG & ChromaDB Configuration (v1 strictly uses local ONNX all-MiniLM-L6-v2, 384 dims)
+    chroma_persist_directory: str = "data/chroma"
+    chroma_collection_name: str = "grillme_code_chunks"
+    embedding_model_name: str = "all-MiniLM-L6-v2"
+    embedding_dimension: int = 384
+    embedding_batch_size: int = 64
+    retrieval_default_top_k: int = 5
+
 
 settings = Settings()

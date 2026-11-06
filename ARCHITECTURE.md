@@ -173,8 +173,11 @@ Source Code Files
   - The chunker architecture uses an extensible base interface (`BaseCodeChunker`) so that dedicated language parsers can be added incrementally in future releases without redesigning the ingestion pipeline.
 
 ### 4.3 Storage Abstraction & ChromaDB
-- **Storage Abstraction:** All vector operations (adding documents, similarity search, filtering) are defined through a clean, minimal interface (`VectorStore`).
-- **ChromaDB as Sole Local Vector Store:** For version 1, ChromaDB is the sole local vector store implementation. It runs embedded in-process without requiring external cloud accounts or Docker daemon setup.
+- **Storage Abstraction:** All vector operations (upsert, similarity search, metadata filtering, chunk deletion) are defined through a clean, minimal interface (`VectorStore`), decoupling business logic from the database engine.
+- **ChromaDB as Sole Local Vector Store:** For version 1, ChromaDB is the sole local vector store implementation. It runs locally with persistent disk storage (`data/chroma`) without requiring external cloud accounts or Docker daemon setup.
+- **Deterministic Chunk IDs:** Chunk IDs are generated deterministically using SHA-256 fingerprints combining canonical repository ID, file path, chunk type, symbol name, and line numbers (`f"{repo_id}:{file_path}:{chunk_type}:{symbol}:{start_line}:{content_hash[:16]}"`), ensuring idempotent re-indexing without duplicate records.
+- **Local ONNX Embeddings:** Embeddings are produced locally using `all-MiniLM-L6-v2` (384 dimensions) via ONNX runtime, requiring zero external API keys or PyTorch footprint. A `MockEmbeddingProvider` generates deterministic unit vectors for fast, isolated unit tests.
+- **Strict Repository Isolation:** All vector queries enforce explicit repository scoping via metadata filters (`where={"repo_id": repo_id}`), ensuring multi-tenant repository isolation where chunks from one codebase are never leaked into another.
 - **No Additional Stores in v1:** Do not implement Qdrant, Pinecone, or other vector stores in v1. The abstraction interface exists purely to allow clean replacement or addition in future iterations.
 
 ### 4.4 Hybrid Retrieval
