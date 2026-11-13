@@ -31,6 +31,11 @@ from backend.app.interview.state import (
 from backend.app.rag.exceptions import RepositoryNotIndexedError
 from backend.app.rag.services.retrieval_service import RetrievalService
 from backend.app.rag.vector_store.base import VectorStore
+from backend.app.reporting.models import ComprehensiveReport
+from backend.app.reporting.synthesizer import (
+    BaseReportSynthesizer,
+    DeterministicReportSynthesizer,
+)
 
 
 class InterviewService:
@@ -43,6 +48,7 @@ class InterviewService:
         checkpointer_manager: SQLiteCheckpointerManager,
         engine: BaseInterviewEngine | None = None,
         pipeline: EvaluationPipeline | None = None,
+        synthesizer: BaseReportSynthesizer | None = None,
     ) -> None:
         self.retrieval_service = retrieval_service
         self.vector_store = vector_store
@@ -53,6 +59,7 @@ class InterviewService:
             if self.retrieval_service
             else None
         )
+        self.synthesizer = synthesizer or DeterministicReportSynthesizer()
 
         # Build persistent graph connected to the shared SQLite checkpointer
         self._graph: CompiledStateGraph[InterviewState, Any, Any, Any] = build_interview_graph(
@@ -60,6 +67,7 @@ class InterviewService:
             engine=self.engine,
             checkpointer=self.checkpointer_manager.get_saver(),
             pipeline=self.pipeline,
+            synthesizer=self.synthesizer,
         )
 
     def create_interview(self, request: CreateInterviewRequest) -> InterviewResponse:
@@ -220,3 +228,40 @@ class InterviewService:
             InterviewNotFoundError: If interview does not exist.
         """
         return self.get_interview(interview_id)
+
+    def get_interview_report(self, interview_id: str) -> ComprehensiveReport:
+        """Retrieve the synthesized post-interview performance report for a completed session.
+
+        Args:
+            interview_id: Unique interview identifier.
+
+        Returns:
+            ComprehensiveReport synthesized performance report.
+
+        Raises:
+            InterviewNotFoundError: If interview does not exist.
+            InterviewStateError: If interview is not yet completed.
+        """
+        config = make_thread_config(interview_id)
+        snapshot = self._graph.get_state(config)
+
+        if not snapshot.values:
+            raise InterviewNotFoundError(interview_id)
+
+        current_status = snapshot.values.get("status")
+        summary_dict = snapshot.values.get("summary_report")
+
+        if summary_dict:
+            return ComprehensiveReport.model_validate(summary_dict)
+
+        if current_status == "completed":
+            return self.synthesizer.synthesize_from_state(cast(InterviewState, snapshot.values))
+
+        raise InterviewStateError(
+            interview_id=interview_id,
+            current_status=str(current_status),
+            detail=(
+                f"Report is not available because the interview is in '{current_status}' state. "
+                "Only completed interviews have finalized reports."
+            ),
+        )

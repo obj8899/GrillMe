@@ -283,3 +283,33 @@ Adopt **Option 3: Decomposed Multi-Stage Fact-Checking Architecture**.
 - **Positive:** Zero hallucination of evidence or file paths; clear separation between candidate falsehoods and unindexed code; deterministic testing; resilient against prompt injection via `<candidate_answer>` and `<repo_evidence>` delimiters; clean compatibility with existing Phase 3 graph and API.
 - **Negative / Risks:** More structured boilerplate and Pydantic schemas; deterministic heuristic evaluator relies on known contradiction patterns until external cloud LLM providers are connected.
 - **Mitigation:** The `BaseEvaluator` abstraction ensures that cloud LLM providers (OpenAI, Anthropic, Gemini) can be connected seamlessly without modifying graph nodes, pipeline contracts, or state schemas.
+
+---
+
+### ADR-011: Report Synthesis Architecture, Deterministic Aggregation, SQLite Checkpoint Persistence, and Multi-Format Exporters
+
+- **Status:** Accepted
+- **Date:** 2026-11-06
+- **Author(s):** Antigravity AI & Core Team
+
+#### Context & Problem Statement
+At the conclusion of a technical interview, multi-turn evaluation data, fact-checking verdicts, code citations, and qualitative notes must be compiled into a clear, actionable performance report. Relying on an unstructured, single-prompt LLM call to synthesize the entire report introduces hallucination risks (inventing scores that contradict turn evaluations, dropping legitimate code citations, or hallucinating repository paths). Furthermore, introducing a separate relational database table or ORM for reports in Phase 5 creates dual-write consistency risks and unnecessary operational overhead for local developer environments.
+
+#### Considered Options
+1. **Monolithic LLM Report Synthesis Prompt:** Feed all turns and evaluations into an LLM and ask for a free-form report. High risk of mathematical inconsistency, score hallucination, lost citations, and prompt injection from candidate text.
+2. **Dedicated Relational Database (SQLAlchemy / SQLModel):** Maintain a separate relational database for interview session metadata and reports alongside the LangGraph checkpointer. Introduces duplicate persistence layers, dual-write synchronization complexity, and schema migration overhead.
+3. **Deterministic Report Synthesizer with Unified SQLite Checkpoint Persistence:** Aggregate multi-turn scores and rubrics deterministically using typed Pydantic models (`ComprehensiveReport`), store the report atomically in `InterviewState["summary_report"]` within the LangGraph SQLite checkpointer (`data/checkpoints/interviews.sqlite`), and export via dedicated JSON and GitHub Flavored Markdown exporters.
+
+#### Decision & Rationale
+Adopt **Option 3: Deterministic Report Synthesizer with Unified SQLite Checkpoint Persistence**.
+- **Deterministic Aggregation (`DeterministicReportSynthesizer`):** Calculates overall score (0–10 scale) as the exact arithmetic mean of turn scores; maps to `PerformanceBand` (`exceptional`, `strong`, `adequate`, `needs_improvement`); normalizes dimensional averages (1–5 scale); and identifies weak topics strictly using the `< 7.0` threshold.
+- **Evidence Highlights & Discrepancies:** Resolves positive highlights exclusively from `CORROBORATED` claims with verified file provenance (filtering out unverified or empty citations). Synthesizes discrepancy explanations exclusively from `CONTRADICTED` claims.
+- **Actionable Retry Questions:** Generates targeted practice questions referencing specific repository files and weaknesses to help candidates improve.
+- **Unified SQLite Persistence:** Stores the serialized `ComprehensiveReport` directly within `InterviewState["summary_report"]` in `interviews.sqlite`. No separate database or ORM table is created. An automated reconstruction fallback re-derives the report on-the-fly if `summary_report` is omitted in completed sessions.
+- **Backward Compatibility:** Injects legacy fields (`average_score`, `summary`, `recommendations`) to ensure Phase 3 `FinalReportResult` consumers remain 100% operational without breaking changes.
+- **Multi-Format REST API:** Serves finalized reports via `GET /api/interviews/{interview_id}/report` in both structured JSON (`application/json`) and styled GitHub Flavored Markdown (`text/markdown`).
+
+#### Consequences & Trade-offs
+- **Positive:** Zero scoring hallucination; mathematical consistency guaranteed; exact citation provenance preserved; lightweight single-file persistence in SQLite; clean separation of concerns; support for both machine-readable JSON and human-readable Markdown.
+- **Negative / Risks:** Complex cross-session analytics queries (e.g. "average score across 1,000 candidates") require inspecting SQLite checkpoint blobs rather than issuing relational SQL queries.
+- **Mitigation:** For local single-developer mock interviewing (v1), the unified checkpointer persistence is ideal and robust. When multi-tenant cross-session analytics are required in future phases, a dedicated analytics database or export pipeline can be added without altering the synthesizer contract.

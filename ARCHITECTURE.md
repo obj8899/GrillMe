@@ -35,8 +35,7 @@ flowchart TD
         StorageInterface["VectorStore Abstraction Interface"]
         ChromaDB["ChromaDB (Sole Local Vector Store for v1)"]
         BM25Index["Keyword / Symbol Index"]
-        SessionStore["Relational Session DB (SQLite: Sessions & Reports)"]
-        GraphCheckpointer["LangGraph SQLite Checkpointer (Graph State)"]
+        GraphCheckpointer["LangGraph SQLite Checkpointer (Graph State & Reports)"]
     end
 
     subgraph LLMTier["External Intelligence"]
@@ -53,8 +52,8 @@ flowchart TD
     Orchestrator <-->|Hybrid Retrieval| StorageInterface
     Orchestrator <--> BM25Index
     Orchestrator <-->|Prompt / Completion| LLM
-    Orchestrator <-->|State Checkpoints| GraphCheckpointer
-    API <-->|Metadata & Final Reports| SessionStore
+    Orchestrator <-->|State Checkpoints & Final Reports| GraphCheckpointer
+    API <-->|State, Turns & Reports| GraphCheckpointer
 ```
 
 ---
@@ -85,52 +84,62 @@ sequenceDiagram
     participant Ingest as Ingestion Service
     participant RAG as Retrieval Engine (ChromaDB)
     participant Graph as LangGraph Orchestrator
-    participant Checkpoint as SQLite Checkpointer (Graph State)
-    participant SessionDB as SQLite Session DB (Metadata)
+    participant Checkpoint as SQLite Checkpointer (interviews.sqlite)
+    participant Synth as Report Synthesizer
     participant LLM as LLM Provider
 
     Candidate->>UI: Submit public GitHub URL
-    UI->>API: POST /api/interviews/create { repo_url }
-    API->>SessionDB: Create interview record (status=INGESTING)
+    UI->>API: POST /api/rag/index { repo_url }
     API->>Ingest: Trigger ingestion task
     Ingest->>Ingest: Clone repo, filter noise, parse (Python/TS/fallback)
     Ingest->>RAG: Index chunks into ChromaDB & BM25
     Ingest-->>API: Ingestion complete & Repo profile built
-    API->>SessionDB: Update interview record (status=IN_PROGRESS)
-    API-->>UI: Session Ready
+    API-->>UI: Repository Indexed & Ready
+
+    UI->>API: POST /api/interviews { repo_id, max_turns, candidate_id }
+    API->>Graph: Initialize InterviewState
+    Graph->>RAG: Fetch context chunks for initial topic
+    RAG-->>Graph: Return code snippets
+    Graph->>LLM: Generate grounded question
+    LLM-->>Graph: Question generated
+    Graph->>Checkpoint: Persist state & pause at await_answer interrupt
+    Graph-->>API: Yield question (status=waiting_for_answer)
+    API-->>UI: Display first question to candidate
 
     loop Interview Turns (Topics 1 to N)
-        API->>Graph: Advance interview step (session_id, thread_id)
-        Graph->>RAG: Fetch module context for current topic
-        RAG-->>Graph: Return code snippets
-        Graph->>LLM: Generate grounded question
-        LLM-->>Graph: Question generated
-        Graph->>Checkpoint: Persist checkpoint (PAUSED at await_response)
-        Graph-->>API: Yield question
-        API-->>UI: Display question to candidate
-        
-        Note over Candidate,Graph: Graph execution is halted. State safely persisted in SQLite.
-        
+        Note over Candidate,Graph: Graph execution halted. State safely persisted in SQLite.
         Candidate->>UI: Submit technical response
-        UI->>API: POST /api/interviews/{id}/message { answer }
-        API->>Checkpoint: Load checkpointed state (thread_id)
-        API->>Graph: Resume execution with candidate answer
-        Graph->>RAG: Retrieve evidence matching candidate's claims
+        UI->>API: POST /api/interviews/{id}/answer { answer }
+        API->>Checkpoint: Load checkpointed state
+        API->>Graph: Resume execution with Command(resume=answer)
+        Graph->>RAG: Retrieve evidence matching candidate assertions
         RAG-->>Graph: Return verification snippets
-        Graph->>LLM: Evaluate response accuracy & depth against rubric
-        LLM-->>Graph: Evaluation result (Score, Gaps, FollowUpNeeded?)
-        alt Answer is vague or factually inaccurate
-            Graph->>Graph: Set next action = PROBE_FOLLOW_UP
-        else Answer is complete and accurate
-            Graph->>Graph: Advance topic index
+        Graph->>LLM: Evaluate response (Fact-Checking & Multi-Dimensional Rubric)
+        LLM-->>Graph: EnhancedEvaluationResult (Verdicts, Discrepancies, Dimensions)
+        alt Discrepancy detected or technical_accuracy < 3.0 (and follow-ups < max)
+            Graph->>Graph: Trigger targeted follow-up probe
+            Graph->>Checkpoint: Persist state & pause at await_answer interrupt
+            Graph-->>API: Yield follow-up probe
+            API-->>UI: Display follow-up question
+        else Response verified or max follow-ups reached
+            alt More topics remain and current_turn < max_turns
+                Graph->>Graph: Advance to next topic
+                Graph->>Checkpoint: Persist state & pause at await_answer interrupt
+                Graph-->>API: Yield next question
+                API-->>UI: Display next question
+            else All turns completed
+                Graph->>Graph: Transition to node_finalize_report
+            end
         end
     end
 
-    Graph->>LLM: Compile comprehensive evaluation report
-    LLM-->>Graph: Structured report (scores, weak topics, explanations, retry questions)
-    Graph->>SessionDB: Save final report & update status=COMPLETED
-    Graph-->>API: Final report ready
-    API-->>UI: Display final scorecard, explanations, and retry questions
+    Graph->>Synth: Synthesize comprehensive performance report
+    Synth-->>Graph: ComprehensiveReport (Overall score, bands, breakdowns, highlights, discrepancies, retry questions)
+    Graph->>Checkpoint: Persist final report in InterviewState["summary_report"] (status=completed)
+    Graph-->>API: Interview completed
+    UI->>API: GET /api/interviews/{id}/report?format=markdown (or json)
+    API->>Checkpoint: Fetch state and extract summary_report
+    API-->>UI: Serve finalized report (JSON or GFM Markdown)
 ```
 
 ---
@@ -219,10 +228,10 @@ Because technical interviews are interactive human-in-the-loop conversations ove
 3. **Resume & Transition:** When the candidate submits an answer via `POST /api/interviews/{interview_id}/answer`, the API resumes execution with `Command(resume=answer)`. The graph wakes up directly inside `await_answer`, records the response, evaluates it across 3 dimensions via `evaluate_answer`, updates the turn history, and evaluates progression edges.
 
 ### 5.2 SQLite Checkpointer vs. Session Data Architecture
-GrillMe cleanly distinguishes between graph state checkpointing and application session data:
-- **LangGraph SQLite Checkpointer (`data/checkpoints/interviews.sqlite`):** Powered by `langgraph-checkpoint-sqlite>=3.1.0` (`SqliteSaver`). Persists graph execution state (visited nodes, state variables, pending interrupts, turn history) with WAL journal mode.
-- **Service & API Layer (`InterviewService`):** Exposes high-level operations (`create_interview`, `get_interview`, `submit_answer`, `cancel_interview`, `resume_interview`) via FastAPI routes under `/api/interviews`.
-- **Engine Abstraction (`BaseInterviewEngine`):** Abstract base class decoupling graph orchestration from LLM providers. Phase 3 provides deterministic `MockInterviewEngine` for offline test suites; Phase 4 will connect production LLM providers.
+GrillMe cleanly distinguishes between graph state checkpointing, session operations, and evaluation synthesis:
+- **LangGraph SQLite Checkpointer (`data/checkpoints/interviews.sqlite`):** Powered by `langgraph-checkpoint-sqlite>=3.1.0` (`SqliteSaver`). Persists graph execution state (visited nodes, state variables, pending interrupts, turn history, and finalized `summary_report`) with WAL journal mode. In Phase 5, the SQLite checkpointer is the sole, authoritative persistence store for interview sessions and reports—eliminating the operational overhead and synchronization risks of maintaining a duplicate database.
+- **Service & API Layer (`InterviewService`):** Exposes high-level operations (`create_interview`, `get_interview`, `submit_answer`, `cancel_interview`, `resume_interview`, `get_interview_report`) via FastAPI routes under `/api/interviews`.
+- **Engine & Synthesis Abstractions:** Abstract interfaces (`BaseInterviewEngine`, `BaseReportSynthesizer`) decouple graph orchestration from LLM providers and reporting logic. Deterministic implementations (`MockInterviewEngine`, `DeterministicReportSynthesizer`) power offline test suites and production execution.
 
 ### 5.3 Implemented Interview State Schema (`InterviewState`)
 ```python
@@ -385,24 +394,98 @@ The evaluation pipeline integrates directly with LangGraph:
 
 ---
 
-## 7. Proposed Technology Stack
+## 7. Report Synthesis & Markdown Exporter Architecture (Phase 5)
 
-> **Note:** The components listed below represent the confirmed architectural direction. Decisions marked with *(Proposed)* will be validated during early implementation phases.
+Phase 5 introduces comprehensive post-interview report synthesis, transforming raw multi-turn evaluation data, fact-checking verdicts, and code citations into an actionable performance scorecard.
+
+### 7.1 Text-Only Interview Scope
+The interview experience and reporting pipeline in GrillMe are strictly **text-based**. Real-time voice, video, speech-to-text, facial expression tracking, or streaming audio pipelines are **explicitly out of scope** for the current version.
+
+### 7.2 Reporting Domain Models (`backend/app/reporting/models.py`)
+Reporting domain models are strictly typed with Pydantic v2 and provide a decoupled representation of candidate performance:
+- **`PerformanceBand` (Enum):**
+  - `exceptional` (Overall score >= 8.5)
+  - `strong` (Overall score >= 7.0)
+  - `adequate` (Overall score >= 5.0)
+  - `needs_improvement` (Overall score < 5.0)
+- **`DimensionSummary`:** Cumulative scoring per evaluation dimension (1.0 to 5.0 scale), tracking average score, evaluation count, and qualitative feedback summaries. Evaluated dimensions preserve Phase 4 canonical keys: `technical_accuracy`, `implementation_depth`, `architectural_clarity`, and `edge_case_awareness`.
+- **`TopicPerformance`:** Topic-level performance summary tracking average score (0.0 to 10.0 scale), turn count, strengths, weaknesses, and an `is_weak` boolean flag (triggered when `average_score < 7.0`).
+- **`EvidenceHighlight`:** Corroborated candidate claims demonstrating mastery, paired with exact codebase citations (`file_path`, `start_line`, `end_line`, `snippet`) and contextual notes.
+- **`DiscrepancyExplanation`:** Detailed breakdown of contradicted candidate claims, detailing the claimed assertion, actual codebase reality, severity, supporting code citations, and a conceptual explanation of why the discrepancy matters.
+- **`RetryPracticeQuestion`:** Targeted practice questions generated for weak topics (`score < 7.0`) and detected discrepancies, providing concrete guidance, focus areas, and reference code citations for the candidate to retry.
+- **`TurnScorecard`:** Per-turn summary capturing topic, question, candidate answer, overall turn score (0.0 to 10.0), dimensional scores (1.0 to 5.0), and verification verdict summary.
+- **`ComprehensiveReport`:** Unified final report model aggregating overall score (0.0 to 10.0), performance band, dimensional breakdown, topic breakdowns, weak topics list, evidence highlights, discrepancy explanations, retry practice questions, turn scorecards, generation timestamp, repository profile, and candidate ID.
+  - **Backward Compatibility:** Includes top-level adapter keys `average_score`, `summary`, and `recommendations` guaranteeing full compatibility with Phase 3 `FinalReportResult` consumers.
+
+### 7.3 Report Synthesizers (`backend/app/reporting/synthesizer.py`)
+- **`BaseReportSynthesizer` (ABC):** Defines the asynchronous report synthesis interface `synthesize_report(interview_id, state, candidate_id) -> ComprehensiveReport`.
+- **`DeterministicReportSynthesizer`:** Pure deterministic synthesizer that processes multi-turn evaluation data:
+  - Aggregates overall turn scores using arithmetic mean on a 0.0–10.0 scale.
+  - Maps overall score to `PerformanceBand`.
+  - Normalizes dimensional scores across turns (1.0–5.0 scale).
+  - Groups turns by topic, computes topic averages, and marks topics with score < 7.0 as weak topics.
+  - Resolves positive evidence highlights from claims with `CORROBORATED` verdicts, resolving original claim statements and filtering out unverified or empty citations.
+  - Synthesizes discrepancy explanations for claims with `CONTRADICTED` verdicts, extracting claimed assertions, codebase realities, severity, and explanatory rationale.
+  - Formulates actionable retry questions with code references targeted specifically at identified weak topics and discrepancies.
+  - Generates turn scorecards with verification summaries.
+  - Sanitizes untrusted text (candidate answers and repository code snippets) using prompt and report delimiter escaping (`sanitize_untrusted_text`).
+- **`MockReportSynthesizer`:** Deterministic mock provider producing structured sample reports for fast offline test suites.
+
+### 7.4 Markdown Exporter (`backend/app/reporting/markdown_exporter.py`)
+The `export_report_to_markdown(report: ComprehensiveReport) -> str` function converts structured report data into clean, readable GitHub Flavored Markdown (GFM):
+- **Executive Summary:** Overall score badge, performance band, candidate and repository metadata, and generated timestamp.
+- **Dimensional Breakdown:** Markdown table displaying scores (1.0–5.0) and qualitative feedback across Technical Accuracy, Implementation Depth, Architectural Clarity, and Edge Case Awareness.
+- **Topic Performance Table:** Scores (0.0–10.0) per topic with visual badges for weak topics (`< 7.0`) requiring further preparation.
+- **Evidence Highlights:** Grounded candidate quotes and verified code citations (`file_path:lines`) highlighting technical strengths.
+- **Technical Discrepancies & Realities:** Clear comparisons between candidate assertions and actual repository architecture, paired with code snippets and conceptual explanations.
+- **Actionable Retry Practice Questions:** Concrete questions with focus areas and suggested repository files for targeted remediation.
+- **Detailed Turn Scorecards:** Itemized per-turn breakdown of questions, answers, and rubric scores.
+
+### 7.5 LangGraph Finalization Integration
+- **`node_finalize_report` (`backend/app/interview/nodes/finalization.py`):**
+  - Executed at the terminal stage of the LangGraph state machine when topic progression completes or `max_turns` is reached.
+  - Invokes `BaseReportSynthesizer.synthesize_report()` on completed interview turns.
+  - Stores the full serialized report dictionary in `InterviewState["summary_report"]` and records `InterviewState["overall_score"]`.
+  - Injects legacy compatibility fields (`average_score`, `summary`, `recommendations`) to ensure Phase 3 callers remain unbroken.
+
+### 7.6 Persistence Architecture: SQLite Checkpointer (No Separate Database)
+GrillMe persists interview sessions and final reports directly within the LangGraph SQLite checkpointer:
+- **Storage Location:** `data/checkpoints/interviews.sqlite` managed by `SqliteSaver`.
+- **Single Source of Truth:** `InterviewState["summary_report"]` stores the comprehensive report within the thread state keyed by `interview_id`.
+- **No Separate Database Required:** Phase 5 eliminates the overhead of managing a separate relational database or ORM table for reports; session metadata, turn history, and finalized reports reside atomically within the SQLite checkpointer.
+- **Reconstruction Fallback:** In `InterviewService.get_interview_report()`, if an interview has `status == "completed"` but `summary_report` was somehow omitted or incomplete, the service deterministically reconstructs the report on-the-fly from the checkpointed turn history.
+
+### 7.7 Report Retrieval REST API (`backend/app/api/routes/interview.py`)
+- **Endpoint:** `GET /api/interviews/{interview_id}/report`
+- **Query Parameter:** `format` (`json` [default] or `markdown`)
+- **Response Modes:**
+  - `format=json`: Returns HTTP 200 with `application/json` payload conforming to `ComprehensiveReport`.
+  - `format=markdown`: Returns HTTP 200 with `text/markdown; charset=utf-8` containing the GFM formatted report.
+- **Error Handling:**
+  - `404 Not Found`: If `interview_id` does not exist in the checkpointer.
+  - `409 Conflict`: If the interview is currently in progress (`created`, `in_progress`, `waiting_for_answer`) or was `cancelled`.
+  - `422 Unprocessable Entity`: If an unsupported format query parameter is supplied (e.g. `format=pdf`).
+
+---
+
+## 8. Confirmed & Proposed Technology Stack
+
+> **Note:** The components listed below represent the confirmed architectural direction. Decisions marked with *(Proposed)* will be validated during future implementation phases.
 
 | Layer | Technology | Rationale | Status |
 |---|---|---|---|
 | **Backend API** | **FastAPI (Python 3.11+)** | High performance, native asynchronous support, clean integration with Python AI libraries, automatic OpenAPI docs. | *Confirmed* |
 | **Workflow Engine** | **LangGraph / LangChain** | State machine with first-class pause/checkpoint/resume support for human-in-the-loop multi-turn chat. | *Confirmed* |
-| **Graph Checkpointer** | **SQLite-backed Checkpointer** | Persists LangGraph graph state across HTTP turns and server restarts. (Verify exact checkpointer package API during implementation). | *Confirmed* |
+| **Graph Checkpointer & Persistence** | **SQLite Checkpointer (`langgraph-checkpoint-sqlite`)** | Persists graph state, turns, and finalized reports under `data/checkpoints/interviews.sqlite`. Sole session/report database for v1. | *Confirmed* |
 | **Vector Store** | **ChromaDB (Local / Embedded)** | Zero external cloud dependency for local dev; accessed via a minimal `VectorStore` abstraction for future swappability. Sole store for v1. | *Confirmed* |
 | **Code Parsing** | **Custom AST (Python, JS/TS) + Fallback Chunker** | Syntax-aware structural chunking for Python and JS/TS; extensible fallback text chunker for unsupported file types. | *Confirmed* |
 | **Embeddings & LLM** | **OpenAI / Anthropic / Google Gemini (Pluggable)** | Abstracted behind a common client interface configurable via environment variables. | *Proposed* |
-| **Application Session DB** | **SQLite (via SQLAlchemy / SQLModel)** | Lightweight local database for session metadata, audit logs, and final reports. | *Proposed* |
+| **Report Exporter** | **Deterministic Synthesizer + GFM Markdown** | Mathematically rigorous scoring, rubric normalization, weak-topic identification (<7.0), and GFM rendering. | *Confirmed* |
 | **Web Frontend** | **React + Vite + Tailwind CSS** | Lightweight, responsive chat and report UI. *Scheduled for development in Phase 6 after backend interview flow is verified.* | *Confirmed* |
 
 ---
 
-## 8. Benchmark-Based Evaluation Strategy
+## 9. Benchmark-Based Evaluation Strategy
 
 To ensure objective grading, reliable fact-checking, and protection against evaluation hallucination, GrillMe uses a **manually verified benchmark approach**. Evaluation assesses retrieval quality and answer grading rigor—not merely whether the code runs without crashes:
 
@@ -422,7 +505,7 @@ To ensure objective grading, reliable fact-checking, and protection against eval
 
 ---
 
-## 9. Important Design Decisions & Trade-Offs
+## 10. Important Design Decisions & Trade-Offs
 
 ### 1. Static RAG vs. Dynamic Container Execution
 - **Decision:** Use static repository analysis and RAG rather than executing candidate code in sandboxed containers.
@@ -440,12 +523,20 @@ To ensure objective grading, reliable fact-checking, and protection against eval
 - **Decision:** Use an SQLite-backed checkpointer as the primary local persistence mechanism for LangGraph, reserving `MemorySaver` only for isolated test experiments.
 - **Trade-off:** Requires verifying package compatibility and managing an SQLite file, but guarantees that in-progress interviews survive backend server restarts or process recycles.
 
+### 5. Unified SQLite Checkpoint Persistence vs. Separate Reporting Database
+- **Decision:** Persist the finalized `ComprehensiveReport` directly within `InterviewState["summary_report"]` in `interviews.sqlite` instead of spinning up an independent SQLAlchemy/SQLModel database table in Phase 5.
+- **Trade-off:** Drastically reduces operational footprint, avoids dual-write synchronization bugs, and keeps interview session state atomic. Cross-interview analytics can be added in future versions if multi-candidate querying is needed.
+
+### 6. Deterministic Report Synthesis vs. Pure LLM Synthesis
+- **Decision:** Use a deterministic aggregation algorithm (`DeterministicReportSynthesizer`) for mathematical scoring, performance band classification, weak topic filtering (< 7.0), and quote/discrepancy resolution, backed by prompt foundations for conceptual explanations.
+- **Trade-off:** Eliminates score hallucinations, ensures 100% mathematical consistency across turns, and preserves exact code citation provenance.
+
 ---
 
-## 10. Security and Privacy Considerations
+## 11. Security and Privacy Considerations
 
 1. **Public Repositories Only:** Restricting v1 strictly to public repositories avoids handling OAuth tokens or private intellectual property.
-2. **Untrusted Input Treatment:** All repository content (code, comments, `README.md`) and candidate answers are treated strictly as **untrusted input**. System prompts wrap evidence in explicit delimiter tags (`<repo_evidence>...</repo_evidence>`) to neutralize prompt injection attempts.
+2. **Untrusted Input Treatment:** All repository content (code, comments, `README.md`) and candidate answers are treated strictly as **untrusted input**. System prompts wrap evidence in explicit delimiter tags (`<repo_evidence>...</repo_evidence>`), and report generators escape delimiter tags via `sanitize_untrusted_text` to neutralize prompt injection attempts.
 3. **Zero Code Execution:** The system parses code as text and syntax trees; it never compiles, runs, or executes ingested code or test scripts.
 4. **Temporary Workspace Isolation & Cleanup:** Cloned repositories are isolated in temporary directories and purged after indexing or session termination.
 5. **Repository Size & File Limits:** Strict size and file count caps protect against Denial of Service (DoS) attacks from massive repositories.

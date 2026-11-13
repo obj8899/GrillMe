@@ -1,8 +1,9 @@
 """FastAPI route handlers for interview creation, answer submission, and lifecycle control."""
 
-from typing import Annotated
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi.responses import PlainTextResponse
 
 from backend.app.interview.dependencies import get_interview_service
 from backend.app.interview.exceptions import (
@@ -20,6 +21,8 @@ from backend.app.interview.models import (
 )
 from backend.app.interview.services.interview_service import InterviewService
 from backend.app.rag.exceptions import InvalidRepoIdentifierError, RepositoryNotIndexedError
+from backend.app.reporting.markdown_exporter import export_report_to_markdown
+from backend.app.reporting.models import ComprehensiveReport
 
 router = APIRouter(prefix="/interviews", tags=["interviews"])
 
@@ -183,4 +186,62 @@ def resume_interview(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Interview session '{interview_id}' was not found.",
+        ) from exc
+
+
+@router.get(
+    "/{interview_id}/report",
+    response_model=ComprehensiveReport,
+    status_code=status.HTTP_200_OK,
+    summary="Get synthesized post-interview performance report",
+    description=(
+        "Retrieve the comprehensive technical performance report for a completed interview. "
+        "Supports JSON (default) and GitHub-Flavored Markdown via the 'format' query parameter."
+    ),
+    responses={
+        status.HTTP_200_OK: {
+            "description": "Synthesized performance report in JSON or Markdown format.",
+            "content": {
+                "application/json": {
+                    "schema": {"$ref": "#/components/schemas/ComprehensiveReport"}
+                },
+                "text/markdown": {"schema": {"type": "string"}},
+            },
+        },
+        status.HTTP_404_NOT_FOUND: {"description": "Interview session not found."},
+        status.HTTP_409_CONFLICT: {"description": "Interview has not completed yet."},
+    },
+)
+def get_interview_report(
+    interview_id: str,
+    service: Annotated[InterviewService, Depends(get_interview_service)],
+    format: Literal["json", "markdown"] = Query(
+        default="json",
+        description="Desired output format: 'json' (default) or 'markdown'",
+    ),
+) -> ComprehensiveReport | Response:
+    """Retrieve post-interview performance report in JSON or Markdown format."""
+    try:
+        report = service.get_interview_report(interview_id)
+        if format == "markdown":
+            md_content = export_report_to_markdown(report)
+            return PlainTextResponse(
+                content=md_content,
+                media_type="text/markdown",
+            )
+        return report
+    except InterviewNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Interview session '{interview_id}' was not found.",
+        ) from exc
+    except InterviewStateError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=exc.detail,
+        ) from exc
+    except CheckpointerError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to read interview state checkpoint.",
         ) from exc

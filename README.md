@@ -4,7 +4,7 @@ GrillMe is an AI-powered mock technical interviewer that analyzes a candidate's 
 
 ---
 
-## Current Status: Phase 2 — RAG and ChromaDB Vector Storage
+## Current Status: Phase 5 — Report Synthesis, Explanations & Retry Questions Completed
 
 - **Phase 0 (Foundation & Environment):** Completed and verified.
 - **Phase 1 (Repository Ingestion & Code Parsing):** Completed and verified.
@@ -21,6 +21,24 @@ GrillMe is an AI-powered mock technical interviewer that analyzes a candidate's 
   - Semantic code search with repository scoping, language filtering, distance-to-similarity conversion, and exact citations.
   - FastAPI endpoints operational: `POST /api/rag/index`, `POST /api/rag/search`, `GET /api/rag/status`, `DELETE /api/rag/repository`.
   - Empirical evaluation benchmark (`benchmarks/retrieval_benchmark.py`) achieving 100% Recall@1 and MRR 1.0000.
+- **Phase 3 (LangGraph State Machine & SQLite Checkpointer):** Completed and verified.
+  - Stateful pause/interrupt/resume workflow governed by LangGraph.
+  - SQLite checkpointer (`data/checkpoints/interviews.sqlite`) preserving session state across process restarts.
+  - Modular node architecture (`node_retrieve_context`, `node_generate_question`, `node_await_answer`, `node_evaluate_answer`, `node_finalize_report`).
+  - FastAPI `/api/interviews/*` endpoints for creation, turn answers, session inspection, and cancellation.
+- **Phase 4 (Evidence-Based Answer Evaluation & Adaptive Probing):** Completed and verified.
+  - 4-verdict claim taxonomy: `CORROBORATED`, `CONTRADICTED`, `UNVERIFIED_INSUFFICIENT_EVIDENCE`, `GENERAL_KNOWLEDGE`.
+  - Standardized 1–5 scoring across Technical Accuracy, Implementation Depth, Architectural Clarity, and Edge Case Awareness.
+  - Ground-truth file and line range `EvidenceCitation` extraction; zero citation fabrication on missing evidence.
+  - Adaptive follow-up probing targeting detected discrepancies while bounded by `max_follow_ups` and `max_turns`.
+- **Phase 5 (Report Synthesis, Explanations & Retry Questions):** Completed and verified.
+  - `ComprehensiveReport` model aggregating overall score (0–10), performance band (`exceptional`, `strong`, `adequate`, `needs_improvement`), dimensional summaries, topic performance (flagging weak topics `< 7.0`), evidence highlights, discrepancy explanations, actionable retry practice questions, and turn scorecards.
+  - Backward compatibility adapter for Phase 3 `FinalReportResult` (`average_score`, `summary`, `recommendations`).
+  - Deterministic report synthesizer (`DeterministicReportSynthesizer`) with prompt delimiter escaping.
+  - GitHub Flavored Markdown exporter (`export_report_to_markdown`).
+  - LangGraph terminal node integration (`node_finalize_report`) with SQLite checkpointer persistence.
+  - Report retrieval REST API (`GET /api/interviews/{interview_id}/report`) serving both JSON and GFM Markdown.
+- **Phase 6 (Web Frontend & Chat Interface):** Next pending phase (React + Vite + Tailwind CSS). Text-based interview interface; voice and video are out of scope.
 
 ---
 
@@ -55,8 +73,14 @@ D:\grillme\
 │       │       ├── __init__.py
 │       │       ├── health.py     # Health check route (/health & /api/health)
 │       │       ├── ingestion.py  # Repository ingestion endpoint (/api/ingest)
-│       │       ├── interview.py  # Interview lifecycle endpoints (/api/interviews/*)
+│       │       ├── interview.py  # Interview lifecycle & report endpoints (/api/interviews/*)
 │       │       └── rag.py        # RAG endpoints (/api/rag/*)
+│       ├── evaluation/           # Phase 4 evidence-based fact-checking & scoring
+│       │   ├── __init__.py
+│       │   ├── models.py         # ClaimVerdict, EvidenceCitation, DiscrepancyReport, EvaluationDimensions
+│       │   ├── prompts.py        # Untrusted text delimiters & prompt builders
+│       │   ├── evaluator.py      # FactCheckingEvaluator & MockEvaluator
+│       │   └── pipeline.py       # EvaluationPipeline (targeted RAG verification)
 │       ├── ingestion/            # Ingestion & parsing pipeline
 │       │   ├── __init__.py
 │       │   ├── models.py         # Ingestion models, CodeChunk schema & exceptions
@@ -86,35 +110,41 @@ D:\grillme\
 │       │   │   ├── __init__.py
 │       │   │   ├── answer.py     # Candidate answer interrupt node
 │       │   │   ├── context.py    # RAG context retrieval node
-│       │   │   ├── evaluation.py # Answer evaluation node
-│       │   │   ├── finalization.py # Final report compilation node
+│       │   │   ├── evaluation.py # Answer evaluation node (wired to EvaluationPipeline)
+│       │   │   ├── finalization.py # Final report compilation node (wired to synthesizer)
 │       │   │   ├── progression.py # Routing & follow-up progression rules
-│       │   │   └── question.py   # Question formulation node
+│       │   │   └── question.py   # Adaptive question formulation node
 │       │   └── services/         # Orchestration service layer
 │       │       ├── __init__.py
-│       │       └── interview_service.py # High-level interview session coordinator
-│       └── rag/                  # RAG & ChromaDB subsystem
+│       │       └── interview_service.py # High-level interview session & report coordinator
+│       ├── rag/                  # RAG & ChromaDB subsystem
+│       │   ├── __init__.py
+│       │   ├── models.py         # SearchRequest, SearchResponse, QueryResult, IndexRequest
+│       │   ├── exceptions.py     # RAGError, RepositoryNotIndexedError, EmptyQueryError
+│       │   ├── dependencies.py   # FastAPI dependency injection helpers
+│       │   ├── embeddings/       # Embedding provider abstraction
+│       │   │   ├── __init__.py
+│       │   │   ├── base.py       # BaseEmbeddingProvider
+│       │   │   ├── local.py      # LocalEmbeddingProvider (ONNX all-MiniLM-L6-v2)
+│       │   │   └── mock.py       # MockEmbeddingProvider (fast deterministic testing)
+│       │   ├── vector_store/     # Storage abstraction & implementations
+│       │   │   ├── __init__.py
+│       │   │   ├── base.py       # VectorStore & VectorRecord
+│       │   │   ├── id_generator.py # Deterministic SHA-256 chunk ID hashing
+│       │   │   └── chroma_store.py # Persistent ChromaDB vector store
+│       │   └── services/         # Application orchestration services
+│       │       ├── __init__.py
+│       │       ├── indexing_service.py  # Chunk vectorization & upsert
+│       │       └── retrieval_service.py # Repository-scoped semantic search
+│       └── reporting/            # Phase 5 post-interview report synthesis
 │           ├── __init__.py
-│           ├── models.py         # SearchRequest, SearchResponse, QueryResult, IndexRequest
-│           ├── exceptions.py     # RAGError, RepositoryNotIndexedError, EmptyQueryError
-│           ├── dependencies.py   # FastAPI dependency injection helpers
-│           ├── embeddings/       # Embedding provider abstraction
-│           │   ├── __init__.py
-│           │   ├── base.py       # BaseEmbeddingProvider
-│           │   ├── local.py      # LocalEmbeddingProvider (ONNX all-MiniLM-L6-v2)
-│           │   └── mock.py       # MockEmbeddingProvider (fast deterministic testing)
-│           ├── vector_store/     # Storage abstraction & implementations
-│           │   ├── __init__.py
-│           │   ├── base.py       # VectorStore & VectorRecord
-│           │   ├── id_generator.py # Deterministic SHA-256 chunk ID hashing
-│           │   └── chroma_store.py # Persistent ChromaDB vector store
-│           └── services/         # Application orchestration services
-│               ├── __init__.py
-│               ├── indexing_service.py  # Chunk vectorization & upsert
-│               └── retrieval_service.py # Repository-scoped semantic search
+│           ├── models.py         # ComprehensiveReport, TopicPerformance, EvidenceHighlight, TurnScorecard
+│           ├── prompts.py        # Untrusted text escaping & report prompt foundations
+│           ├── synthesizer.py    # DeterministicReportSynthesizer & MockReportSynthesizer
+│           └── markdown_exporter.py # GitHub Flavored Markdown (GFM) exporter
 ├── benchmarks/                   # RAG evaluation benchmarks
 │   └── retrieval_benchmark.py    # Recall@k and MRR benchmark runner
-└── tests/                        # Automated test suite (97 tests)
+└── tests/                        # Automated test suite (263 tests passed across 24 modules)
     ├── __init__.py
     ├── conftest.py               # TestClient fixtures
     ├── test_health.py            # Health and root endpoint tests
@@ -130,7 +160,18 @@ D:\grillme\
     ├── test_rag_api.py           # /api/rag/* endpoint tests
     ├── test_interview_state.py   # InterviewState & SQLite persistence reconstruction tests
     ├── test_interview_nodes.py   # Engine, context retrieval, rubric & follow-up tests
-    └── test_interview_api.py     # /api/interviews/* REST API integration tests
+    ├── test_interview_api.py     # /api/interviews/* REST API integration tests
+    ├── test_evaluation_contracts.py # Phase 4 evaluation domain models & schemas
+    ├── test_evaluation_prompts.py   # Phase 4 evaluation prompt builder tests
+    ├── test_evaluation_fact_checker.py # Phase 4 FactCheckingEvaluator & 5-stage verification
+    ├── test_evaluation_pipeline.py  # Phase 4 EvaluationPipeline & targeted RAG tests
+    ├── test_interview_adaptive_probing.py # Phase 4 adaptive probing & follow-up tests
+    ├── test_reporting_contracts.py  # Phase 5 reporting models & backward compatibility
+    ├── test_reporting_prompts.py    # Phase 5 report prompts & untrusted text sanitization
+    ├── test_reporting_synthesizer.py # Phase 5 DeterministicReportSynthesizer tests
+    ├── test_reporting_markdown_exporter.py # Phase 5 GitHub Flavored Markdown exporter tests
+    ├── test_reporting_finalization.py # Phase 5 LangGraph finalization node integration tests
+    └── test_reporting_api.py        # Phase 5 /api/interviews/{id}/report API tests
 ```
 
 ---
@@ -423,6 +464,147 @@ Allows a disconnected candidate or UI to recover the active session without subm
 curl -X POST http://127.0.0.1:8000/api/interviews/int_9a8b7c6d5e4f/resume
 ```
 
+### 6. Retrieve Final Performance Report (`GET /api/interviews/{interview_id}/report`)
+Fetches the synthesized post-interview performance report for a completed session. Supports both structured JSON (default) and formatted GitHub Flavored Markdown (GFM).
+
+#### A. JSON Format (`?format=json` or default)
+```bash
+curl -X GET "http://127.0.0.1:8000/api/interviews/int_9a8b7c6d5e4f/report" \
+  -H "Accept: application/json"
+```
+
+Response (`200 OK`):
+```json
+{
+  "interview_id": "int_9a8b7c6d5e4f",
+  "candidate_id": "candidate_jane",
+  "repository": {
+    "repo_id": "fastapi/fastapi",
+    "owner": "fastapi",
+    "name": "fastapi"
+  },
+  "overall_score": 8.5,
+  "performance_band": "strong",
+  "dimensional_breakdown": {
+    "technical_accuracy": {
+      "dimension": "technical_accuracy",
+      "average_score": 4.25,
+      "evaluations_count": 3,
+      "feedback_summary": "Demonstrated solid technical accuracy across turns."
+    },
+    "implementation_depth": {
+      "dimension": "implementation_depth",
+      "average_score": 4.0,
+      "evaluations_count": 3,
+      "feedback_summary": "Good implementation depth with clear code awareness."
+    },
+    "architectural_clarity": {
+      "dimension": "architectural_clarity",
+      "average_score": 4.5,
+      "evaluations_count": 3,
+      "feedback_summary": "Clear grasp of architectural design patterns."
+    },
+    "edge_case_awareness": {
+      "dimension": "edge_case_awareness",
+      "average_score": 3.75,
+      "evaluations_count": 3,
+      "feedback_summary": "Identified key edge cases with minor omissions."
+    }
+  },
+  "topic_breakdowns": [
+    {
+      "topic": "Dependency Injection",
+      "average_score": 8.5,
+      "turns_count": 1,
+      "strengths": ["Clear understanding of Depends in fastapi/params.py"],
+      "weaknesses": [],
+      "is_weak": false
+    }
+  ],
+  "weak_topics": [],
+  "evidence_highlights": [
+    {
+      "turn_index": 0,
+      "topic": "Dependency Injection",
+      "claim_quote": "Depends encapsulates dependency sub-graphs in fastapi/params.py",
+      "citations": [
+        {
+          "file_path": "fastapi/params.py",
+          "start_line": 12,
+          "end_line": 45,
+          "snippet": "class Depends: ..."
+        }
+      ],
+      "context": "Corroborated by codebase evidence"
+    }
+  ],
+  "discrepancy_explanations": [],
+  "retry_questions": [],
+  "turn_scorecards": [
+    {
+      "turn_index": 0,
+      "topic": "Dependency Injection",
+      "question": "In fastapi/params.py, examine Depends...",
+      "candidate_answer": "Depends in fastapi/params.py...",
+      "score": 8.5,
+      "dimension_scores": {
+        "technical_accuracy": 4.25,
+        "implementation_depth": 4.0,
+        "architectural_clarity": 4.5,
+        "edge_case_awareness": 3.75
+      },
+      "verdict_summary": "1 claim corroborated, 0 discrepancies"
+    }
+  ],
+  "average_score": 8.5,
+  "summary": "Completed interview with strong overall performance (score: 8.5/10.0).",
+  "recommendations": ["Continue reviewing edge cases in concurrent request handling."],
+  "generated_at": "2026-11-06T10:05:00Z"
+}
+```
+
+#### B. Markdown Format (`?format=markdown`)
+```bash
+curl -X GET "http://127.0.0.1:8000/api/interviews/int_9a8b7c6d5e4f/report?format=markdown"
+```
+
+Response (`200 OK`, `Content-Type: text/markdown; charset=utf-8`):
+```markdown
+# Technical Interview Performance Report
+
+- **Candidate ID:** candidate_jane
+- **Repository:** fastapi/fastapi
+- **Generated At:** 2026-11-06T10:05:00Z
+- **Performance Band:** Strong
+- **Overall Score:** 8.5 / 10.0
+
+## Executive Summary
+Completed interview with strong overall performance across 3 turns.
+
+## Dimensional Breakdown
+| Dimension | Score (1-5) | Summary |
+|---|---|---|
+| Technical Accuracy | 4.25 | Demonstrated solid technical accuracy across turns. |
+| Implementation Depth | 4.00 | Good implementation depth with clear code awareness. |
+| Architectural Clarity | 4.50 | Clear grasp of architectural design patterns. |
+| Edge Case Awareness | 3.75 | Identified key edge cases with minor omissions. |
+
+## Topic Performance
+| Topic | Turns | Score (0-10) | Status |
+|---|---|---|---|
+| Dependency Injection | 1 | 8.5 | Proficient |
+
+## Evidence Highlights
+- **Turn 0 (Dependency Injection):** *"Depends encapsulates dependency sub-graphs in fastapi/params.py"*
+  - Ground truth: `fastapi/params.py:12-45`
+...
+```
+
+#### Error Status Codes:
+- `404 Not Found`: If `interview_id` does not exist in the checkpointer.
+- `409 Conflict`: If the interview is still in progress (`created`, `in_progress`, `waiting_for_answer`) or was cancelled.
+- `422 Unprocessable Entity`: If `format` is not `json` or `markdown`.
+
 ---
 
 ## Interview Lifecycle & Persistence Architecture
@@ -430,7 +612,9 @@ curl -X POST http://127.0.0.1:8000/api/interviews/int_9a8b7c6d5e4f/resume
 - **Human-in-the-Loop Interrupts:** LangGraph pauses execution inside `await_answer` with status `"waiting_for_answer"`. The server processes other requests with zero CPU overhead.
 - **SQLite Checkpointing:** Graph state is persisted to `data/checkpoints/interviews.sqlite` under thread ID `interview_id`. The interview survives server restarts and crashes.
 - **Strict Idempotency:** Answers can only be submitted when an interview is in `waiting_for_answer` status at the `await_answer` interrupt boundary. Completed and cancelled sessions reject new answers with `409 Conflict`.
-- **Deterministic Mock Engine (Phase 3):** Uses `MockInterviewEngine` to ground questions in actual code chunks, avoid repeated questions, score answers on a 0–10 scale, and enforce follow-up limits without requiring external paid LLM keys. Real LLM prompting will be connected in Phase 4.
+- **Evidence-Based Evaluation (Phase 4):** Evaluates candidate claims against retrieved code evidence using a 4-verdict taxonomy (`CORROBORATED`, `CONTRADICTED`, `UNVERIFIED_INSUFFICIENT_EVIDENCE`, `GENERAL_KNOWLEDGE`) and fixed multi-dimensional rubrics (1–5 scale). Triggers targeted adaptive follow-up probing when contradictions or severe inaccuracies occur.
+- **Report Synthesis (Phase 5):** Aggregates cumulative turn scores, normalized dimensional ratings, weak topic identification (`score < 7.0`), evidence highlights, discrepancy explanations, and actionable retry practice questions into a unified `ComprehensiveReport` available via API in JSON and GFM Markdown.
+- **Persistence Architecture:** Reports and session states are stored atomically in `data/checkpoints/interviews.sqlite` without requiring a separate relational database. In-flight and completed sessions are safely recoverable, with an automated reconstruction fallback if report re-derivation is needed.
 
 ---
 
@@ -489,7 +673,7 @@ python -m pip install -r requirements.txt -r requirements-dev.txt
 
 ### 2. Run Automated Unit & Integration Tests
 ```powershell
-# Run the complete test suite (52 tests across ingestion, parsers, and RAG)
+# Run the complete test suite (263 tests passed across 24 modules)
 pytest
 
 # Optional: Run the live GitHub integration test (requires active internet access)

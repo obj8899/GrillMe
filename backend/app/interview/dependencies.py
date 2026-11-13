@@ -14,6 +14,10 @@ from backend.app.interview.services.interview_service import InterviewService
 from backend.app.rag.dependencies import get_retrieval_service, get_vector_store
 from backend.app.rag.services.retrieval_service import RetrievalService
 from backend.app.rag.vector_store.base import VectorStore
+from backend.app.reporting.synthesizer import (
+    BaseReportSynthesizer,
+    DeterministicReportSynthesizer,
+)
 
 
 @lru_cache(maxsize=1)
@@ -26,6 +30,12 @@ def get_checkpointer_manager() -> SQLiteCheckpointerManager:
 def get_interview_engine() -> BaseInterviewEngine:
     """Return shared BaseInterviewEngine instance (defaults to MockInterviewEngine)."""
     return MockInterviewEngine()
+
+
+@lru_cache(maxsize=1)
+def get_report_synthesizer() -> BaseReportSynthesizer:
+    """Return shared BaseReportSynthesizer instance."""
+    return DeterministicReportSynthesizer()
 
 
 def get_evaluation_pipeline(
@@ -41,6 +51,7 @@ def get_interview_service(
     checkpointer_manager: Annotated[SQLiteCheckpointerManager, Depends(get_checkpointer_manager)],
     engine: Annotated[BaseInterviewEngine, Depends(get_interview_engine)],
     pipeline: Annotated[EvaluationPipeline, Depends(get_evaluation_pipeline)],
+    synthesizer: Annotated[BaseReportSynthesizer, Depends(get_report_synthesizer)],
 ) -> InterviewService:
     """Provide InterviewService with injected RAG, checkpointer, and engine dependencies."""
     return InterviewService(
@@ -49,4 +60,5 @@ def get_interview_service(
         checkpointer_manager=checkpointer_manager,
         engine=engine,
         pipeline=pipeline,
+        synthesizer=synthesizer,
     )

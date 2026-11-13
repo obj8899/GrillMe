@@ -2,7 +2,7 @@
 
 This roadmap breaks down the construction of GrillMe from absolute zero into small, disciplined, and sequential phases. Every phase defines a concrete objective, specific implementation tasks, verifiable deliverables, and rigorous verification criteria.
 
-> **Status Notice:** Phase 0 (Foundation & Environment) is completed and verified. Implementation of Phase 1 has not started.
+> **Status Notice:** Phases 0 through 5 are completed and verified. Implementation of Phase 6 (Web Frontend & Interactive Chat Interface) is next pending.
 
 ---
 
@@ -24,7 +24,7 @@ This roadmap breaks down the construction of GrillMe from absolute zero into sma
 [Phase 4: Answer Evaluation & Fact-Checking]               ──► COMPLETED
                │
                ▼
-[Phase 5: Report Synthesis, Explanations & Retry Questions]
+[Phase 5: Report Synthesis, Explanations & Retry Questions] ──► COMPLETED
                │
                ▼
 [Phase 6: Web Frontend & Chat Interface (React + Vite)]
@@ -182,19 +182,24 @@ Continuous Workstream: Evaluation, Benchmarking & Experiments
 
 ## Phase 5: Report Synthesis, Explanations & Retry Questions
 
-- **Status:** *Not Started*
-- **Objective:** Aggregate multi-turn evaluation data into a structured, readable performance report containing scores, strengths, weak topics, code-grounded explanations, and actionable retry questions.
+- **Status:** *Completed*
+- **Objective:** Aggregate multi-turn evaluation data into a structured, readable performance report containing scores, strengths, weak topics, code-grounded explanations, and actionable retry questions, accessible via REST API in both JSON and GitHub Flavored Markdown formats.
 - **Implementation Tasks:**
-  - Define the report schema: overall score, per-topic breakdown, candidate quote highlights, code citations, weak topic analysis, conceptual explanations, and retry practice questions.
-  - Implement report synthesis prompt in LangGraph's terminal node.
-  - Add exporters for Markdown and JSON formats.
-  - Persist report in the application SQLite database alongside interview session metadata.
+  - **Batch A (Contracts & Prompts):** Define Pydantic v2 reporting models (`ComprehensiveReport`, `DimensionSummary`, `TopicPerformance`, `EvidenceHighlight`, `DiscrepancyExplanation`, `RetryPracticeQuestion`, `TurnScorecard`, `PerformanceBand`), ensure backward compatibility adapters for Phase 3 `FinalReportResult`, and build report prompt foundations with untrusted text delimiter escaping (`backend/app/reporting/models.py`, `backend/app/reporting/prompts.py`).
+  - **Batch B (Synthesizer & Markdown Exporter):** Implement `DeterministicReportSynthesizer` for multi-turn scoring normalization, weak topic tagging (< 7.0), evidence quote resolution, discrepancy synthesis, and targeted retry question generation. Implement `export_report_to_markdown` for GitHub Flavored Markdown export. Implement `MockReportSynthesizer` for unit tests (`backend/app/reporting/synthesizer.py`, `backend/app/reporting/markdown_exporter.py`).
+  - **Batch C (Finalization & Report API):** Wire report synthesizer into LangGraph terminal node (`node_finalize_report`), register synthesizer dependency injection (`get_report_synthesizer`), implement report retrieval with state reconstruction fallback in `InterviewService.get_interview_report`, and expose `GET /api/interviews/{interview_id}/report` endpoint supporting `format=json` and `format=markdown` (`backend/app/interview/nodes/finalization.py`, `backend/app/interview/graph.py`, `backend/app/interview/dependencies.py`, `backend/app/interview/services/interview_service.py`, `backend/app/api/routes/interview.py`).
+  - **Batch D (Documentation & Wrap-Up):** Synchronize `ARCHITECTURE.md`, `ROADMAP.md`, and `README.md` to accurately document the reporting engine, SQLite checkpointer persistence architecture, scoring rules, report retrieval REST API, and Phase 5 verification results.
 - **Expected Deliverables:**
-  - Module: `src/grillme/reporting/` (or `backend/app/reporting/`) containing report compilation, explanation generator, and formatting logic.
-  - Sample generated report validating schema compliance and citation formatting.
+  - Module: `backend/app/reporting/` containing models, synthesizer, markdown exporter, and prompt templates.
+  - LangGraph integration in `backend/app/interview/nodes/finalization.py` and API route in `backend/app/api/routes/interview.py`.
+  - Automated test suites: `tests/test_reporting_contracts.py` (30 tests), `tests/test_reporting_prompts.py` (13 tests), `tests/test_reporting_synthesizer.py` (14 tests), `tests/test_reporting_markdown_exporter.py` (5 tests), `tests/test_reporting_finalization.py` (5 tests), and `tests/test_reporting_api.py` (6 tests).
 - **Verification Criteria:**
-  - Generated report contains all required sections (Summary, Topic Scores, Strengths, Weak Topics, Explanations, Retry Questions, Code Citations).
-  - Scores are mathematically consistent with individual turn evaluations.
+  - Final report contains all required sections (Executive Summary, Overall Score 0–10, Performance Band, Dimensional Breakdown 1–5, Topic Breakdown with weak topic badges, Evidence Highlights with code citations, Technical Discrepancies & Realities, Actionable Retry Questions, and Itemized Turn Scorecards). (Verified: `test_reporting_synthesizer.py` & `test_reporting_markdown_exporter.py`).
+  - Scores are mathematically consistent with turn evaluations; weak topics strictly identified at `< 7.0` threshold. (Verified).
+  - Unverified claims with missing evidence are excluded from positive highlights; only corroborated claims are highlighted. (Verified).
+  - Both JSON and Markdown formats served via `GET /api/interviews/{interview_id}/report` with proper status codes (200, 404, 409, 422). (Verified: `test_reporting_api.py`).
+  - Backward compatibility with Phase 3 `FinalReportResult` maintained via `average_score`, `summary`, and `recommendations` fields. (Verified: `test_reporting_contracts.py` & `test_reporting_finalization.py`).
+  - Full test suite across repository passes (263 tests passed, 1 deselected), Ruff and Mypy 100% clean. (Verified).
 
 ---
 

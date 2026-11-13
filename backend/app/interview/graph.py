@@ -17,6 +17,10 @@ from backend.app.interview.nodes.progression import route_progression
 from backend.app.interview.nodes.question import node_generate_question
 from backend.app.interview.state import InterviewState
 from backend.app.rag.services.retrieval_service import RetrievalService
+from backend.app.reporting.synthesizer import (
+    BaseReportSynthesizer,
+    DeterministicReportSynthesizer,
+)
 
 
 def build_interview_graph(
@@ -24,6 +28,7 @@ def build_interview_graph(
     engine: BaseInterviewEngine | None = None,
     checkpointer: BaseCheckpointSaver[Any] | None = None,
     pipeline: EvaluationPipeline | None = None,
+    synthesizer: BaseReportSynthesizer | None = None,
 ) -> CompiledStateGraph[InterviewState, Any, Any, Any]:
     """Build and compile the GrillMe interview StateGraph.
 
@@ -32,6 +37,7 @@ def build_interview_graph(
         engine: Optional interview engine for question generation, evaluation, and reporting.
         checkpointer: Optional LangGraph BaseCheckpointSaver (e.g. SqliteSaver).
         pipeline: Optional EvaluationPipeline for fact-checking candidate answers.
+        synthesizer: Optional BaseReportSynthesizer for post-interview performance reports.
 
     Returns:
         A compiled StateGraph ready to invoke or stream with thread_id configs.
@@ -41,6 +47,8 @@ def build_interview_graph(
     active_pipeline = pipeline
     if active_pipeline is None and retrieval_service is not None:
         active_pipeline = EvaluationPipeline(retrieval_service=retrieval_service)
+
+    active_synthesizer: BaseReportSynthesizer = synthesizer or DeterministicReportSynthesizer()
 
     def retrieve_context_step(state: InterviewState, config: RunnableConfig) -> dict[str, Any]:
         return node_retrieve_context(state, config=config, retrieval_service=retrieval_service)
@@ -57,7 +65,9 @@ def build_interview_graph(
         )
 
     def finalize_report_step(state: InterviewState, config: RunnableConfig) -> dict[str, Any]:
-        return node_finalize_report(state, config=config, engine=engine)
+        return node_finalize_report(
+            state, config=config, engine=engine, synthesizer=active_synthesizer
+        )
 
     builder.add_node("retrieve_context", retrieve_context_step)
     builder.add_node("generate_question", generate_question_step)
