@@ -1,6 +1,7 @@
 """Interview engine abstraction and deterministic mock implementation."""
 
 from backend.app.interview.engine.base import BaseInterviewEngine
+from backend.app.interview.engine.gemini import GeminiInterviewEngine
 from backend.app.interview.engine.mock import MockInterviewEngine
 from backend.app.interview.engine.models import (
     AnswerEvaluationResult,
@@ -16,6 +17,7 @@ __all__ = [
     "ContextChunkRef",
     "EvaluationRubric",
     "FinalReportResult",
+    "GeminiInterviewEngine",
     "GeneratedQuestion",
     "MockInterviewEngine",
 ]

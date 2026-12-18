@@ -1,7 +1,7 @@
 """Typed interview state definitions for the LangGraph interview state machine."""
 
 from datetime import UTC, datetime
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 InterviewStatus = Literal[
     "created",
@@ -88,6 +88,14 @@ class InterviewState(TypedDict):
     error: str | None
     created_at: str
     updated_at: str
+    blueprint: NotRequired[dict[str, Any] | None]
+    memory: NotRequired[dict[str, Any] | None]
+    interview_stage: NotRequired[str | None]
+    current_plan: NotRequired[dict[str, Any] | None]
+    difficulty: NotRequired[str | None]
+    interview_type: NotRequired[str | None]
+    indexed_version: NotRequired[dict[str, str | None] | None]
+    shadow_comparisons: NotRequired[list[dict[str, Any]] | None]
 
 
 def now_iso() -> str:
@@ -102,6 +110,13 @@ def create_initial_interview_state(
     max_follow_ups: int = 2,
     candidate_id: str | None = None,
     initial_topic: str | None = None,
+    blueprint: dict[str, Any] | None = None,
+    memory: dict[str, Any] | None = None,
+    interview_stage: str | None = None,
+    current_plan: dict[str, Any] | None = None,
+    difficulty: str = "medium",
+    interview_type: str = "system_design",
+    indexed_version: dict[str, str | None] | None = None,
 ) -> InterviewState:
     """Construct a clean, valid initial InterviewState dictionary.
 
@@ -138,4 +153,11 @@ def create_initial_interview_state(
         "error": None,
         "created_at": ts,
         "updated_at": ts,
+        "blueprint": blueprint,
+        "memory": memory,
+        "interview_stage": interview_stage,
+        "current_plan": current_plan,
+        "difficulty": difficulty,
+        "interview_type": interview_type,
+        "indexed_version": indexed_version,
     }

@@ -1,13 +1,17 @@
 """Application configuration settings using Pydantic Settings."""
 
+from pathlib import Path
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_ROOT_ENV_PATH = Path(__file__).resolve().parents[3] / ".env"
 
 
 class Settings(BaseSettings):
     """Central configuration for GrillMe backend."""
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=(str(_ROOT_ENV_PATH), ".env"),
         env_file_encoding="utf-8",
         extra="ignore",
     )
@@ -52,6 +56,23 @@ class Settings(BaseSettings):
     checkpoint_db_path: str = "data/checkpoints/interviews.sqlite"
     interview_default_max_turns: int = 5
     interview_max_follow_ups: int = 2
+    interview_engine_mode: str = "auto"  # 'auto' (Gemini when key set), 'gemini', or 'mock'
+    question_generation_max_retries: int = 1
+    question_generation_timeout_seconds: float = 20.0
+
+    # Evaluation Architecture Configuration (V1 freeze: deterministic default; shadow diagnostic)
+    evaluation_mode: str = "deterministic"  # 'deterministic' or 'shadow' (hybrid deferred)
+    semantic_evaluation_timeout_seconds: float = 15.0
+    semantic_evaluation_max_retries: int = 1
+    semantic_evaluation_max_output_tokens: int = 1024
+    semantic_evaluation_routing_policy: str = "selective"  # 'selective' or 'benchmark_all'
+
+    # Gemini LLM & Intelligence Configuration
+    gemini_api_key: str | None = None
+    gemini_model: str = "gemini-2.5-flash"
+    gemini_timeout_seconds: float = 30.0
+    gemini_max_retries: int = 3
+    knowledge_profile_cache_dir: str = "data/cache/profiles"
 
 
 settings = Settings()

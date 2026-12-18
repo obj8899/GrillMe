@@ -7,6 +7,9 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command
 
 from backend.app.evaluation.pipeline import EvaluationPipeline
+from backend.app.intelligence.blueprint import InterviewBlueprintGenerator
+from backend.app.intelligence.cache import ProfileCache
+from backend.app.intelligence.memory import ConversationMemoryController
 from backend.app.interview.checkpointer import (
     SQLiteCheckpointerManager,
     make_thread_config,
@@ -49,6 +52,8 @@ class InterviewService:
         engine: BaseInterviewEngine | None = None,
         pipeline: EvaluationPipeline | None = None,
         synthesizer: BaseReportSynthesizer | None = None,
+        profile_cache: ProfileCache | None = None,
+        blueprint_generator: InterviewBlueprintGenerator | None = None,
     ) -> None:
         self.retrieval_service = retrieval_service
         self.vector_store = vector_store
@@ -60,6 +65,8 @@ class InterviewService:
             else None
         )
         self.synthesizer = synthesizer or DeterministicReportSynthesizer()
+        self.profile_cache = profile_cache
+        self.blueprint_generator = blueprint_generator or InterviewBlueprintGenerator()
 
         # Build persistent graph connected to the shared SQLite checkpointer
         self._graph: CompiledStateGraph[InterviewState, Any, Any, Any] = build_interview_graph(
@@ -91,6 +98,44 @@ class InterviewService:
         interview_id = f"int_{uuid.uuid4().hex[:12]}"
         config = make_thread_config(interview_id)
 
+        profile = None
+        meta_summary = self.vector_store.get_repo_metadata_summary(canonical_repo_id)
+        content_hashes = meta_summary.get("content_hashes") or []
+        commit_shas = meta_summary.get("commit_shas") or []
+        expected_content_hash = (
+            str(content_hashes[0]) if len(content_hashes) == 1 else None
+        )
+        expected_commit_sha = str(commit_shas[0]) if len(commit_shas) == 1 else None
+        expected_index_fp_raw = meta_summary.get("index_fingerprint")
+        expected_index_fp = str(expected_index_fp_raw) if expected_index_fp_raw else None
+
+        if self.profile_cache is not None:
+            profile = self.profile_cache.get_verified(
+                canonical_repo_id,
+                expected_content_hash=expected_content_hash,
+                expected_index_fingerprint=expected_index_fp,
+                expected_commit_sha=expected_commit_sha,
+            )
+        if profile is not None:
+            blueprint = self.blueprint_generator.generate_from_profile(
+                profile=profile,
+                interview_type=request.interview_type,
+                difficulty=request.difficulty,
+                initial_topic=request.initial_topic,
+            )
+        else:
+            blueprint = self.blueprint_generator.generate_fallback(
+                repo_id=canonical_repo_id,
+                initial_topic=request.initial_topic,
+                interview_type=request.interview_type,
+                difficulty=request.difficulty,
+            )
+
+        memory = ConversationMemoryController.initialize(
+            blueprint=blueprint,
+            initial_topic=request.initial_topic,
+        )
+
         initial_state = create_initial_interview_state(
             interview_id=interview_id,
             repo_id=canonical_repo_id,
@@ -98,6 +143,16 @@ class InterviewService:
             max_follow_ups=request.max_follow_ups,
             candidate_id=request.candidate_id,
             initial_topic=request.initial_topic,
+            blueprint=blueprint.model_dump(mode="json"),
+            memory=memory.to_dict(),
+            interview_stage=memory.state.current_stage.value,
+            difficulty=request.difficulty,
+            interview_type=request.interview_type,
+            indexed_version={
+                "content_hash": expected_content_hash,
+                "index_fingerprint": expected_index_fp,
+                "commit_sha": expected_commit_sha,
+            },
         )
 
         # Run until the first await_answer interrupt
@@ -252,6 +307,16 @@ class InterviewService:
         summary_dict = snapshot.values.get("summary_report")
 
         if summary_dict:
+            if not summary_dict.get("report_version") and snapshot.values.get("turns"):
+                reconstructed = self.synthesizer.synthesize_from_state(
+                    cast(InterviewState, snapshot.values)
+                )
+                if summary_dict.get("overall_score") is not None:
+                    frozen_score = float(summary_dict["overall_score"])
+                    reconstructed.overall_score = frozen_score
+                    if reconstructed.executive_assessment is not None:
+                        reconstructed.executive_assessment.overall_official_score = frozen_score
+                return reconstructed
             return ComprehensiveReport.model_validate(summary_dict)
 
         if current_status == "completed":

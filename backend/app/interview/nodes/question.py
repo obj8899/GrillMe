@@ -5,6 +5,8 @@ from typing import Any
 from langchain_core.runnables.config import RunnableConfig
 
 from backend.app.evaluation.models import EnhancedEvaluationResult
+from backend.app.intelligence.blueprint import InterviewBlueprint
+from backend.app.intelligence.memory import resolve_question_concept_alignment
 from backend.app.interview.engine.base import BaseInterviewEngine
 from backend.app.interview.engine.mock import MockInterviewEngine
 from backend.app.interview.engine.models import (
@@ -72,22 +74,47 @@ def node_generate_question(
 
     turn_idx = state.get("current_turn", 0)
     topic = state.get("current_topic") or f"Component {turn_idx + 1}"
+    difficulty = str(state.get("difficulty") or "medium")
 
-    generated_q = active_engine.generate_question(
-        repo_id=state["repo_id"],
-        topic=topic,
-        turn_index=turn_idx,
-        context_chunks=context_refs,
-        previous_questions=previous_questions,
-        difficulty="medium",
-        is_follow_up=is_follow_up,
-        previous_answer=previous_answer,
-        previous_evaluation=previous_evaluation,
-    )
+    if hasattr(active_engine, "generate_from_state"):
+        generated_q, _, _ = active_engine.generate_from_state(state)
+    else:
+        generated_q = active_engine.generate_question(
+            repo_id=state["repo_id"],
+            topic=topic,
+            turn_index=turn_idx,
+            context_chunks=context_refs,
+            previous_questions=previous_questions,
+            difficulty=difficulty,
+            is_follow_up=is_follow_up,
+            previous_answer=previous_answer,
+            previous_evaluation=previous_evaluation,
+        )
 
-    return {
+    result: dict[str, Any] = {
         "status": "waiting_for_answer",
         "current_question": generated_q.question_text,
         "current_rubric": generated_q.rubric.model_dump(),
         "updated_at": now_iso(),
     }
+
+    raw_bp = state.get("blueprint")
+    raw_plan = state.get("current_plan")
+    if isinstance(raw_bp, dict) and raw_bp and isinstance(raw_plan, dict):
+        try:
+            blueprint = InterviewBlueprint.model_validate(raw_bp)
+            planned_cid = raw_plan.get("concept_id")
+            actual_cid, alignment = resolve_question_concept_alignment(
+                blueprint=blueprint,
+                planned_concept_id=str(planned_cid) if planned_cid else None,
+                question_text=generated_q.question_text,
+                topic=generated_q.topic,
+            )
+            updated_plan = dict(raw_plan)
+            updated_plan["actual_concept_id"] = actual_cid
+            updated_plan["question_alignment"] = alignment
+            result["current_plan"] = updated_plan
+        except Exception:
+            pass
+
+    return result
