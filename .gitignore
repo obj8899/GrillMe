@@ -37,7 +37,10 @@ MANIFEST
 # Testing, Linting & Type Checking
 .pytest_cache/
 .coverage
+coverage/
 htmlcov/
+.nyc_output/
+*.lcov
 .tox/
 .nox/
 .ruff_cache/
@@ -45,14 +48,25 @@ htmlcov/
 .dmypy.json
 dmypy.json
 
+# Frontend Dependencies, Build Output & Logs
+node_modules/
+frontend/dist/
+*.log
+logs/
+
 # Environment Variables & Secrets (Keep .env.example tracked)
 .env
 .env.*
+*.local
 !.env.example
 
-# Local SQLite Databases & Session Checkpoints
+# Local SQLite Databases, WAL Files & Session Checkpoints
 *.db
+*.db-wal
+*.db-shm
 *.sqlite
+*.sqlite-wal
+*.sqlite-shm
 *.sqlite3
 
 # Temporary Cloned Repositories & Ingestion Sandbox
@@ -63,6 +77,8 @@ tmp/
 # Local Vector Database & Persistent Storage
 data/
 data/chroma/
+data/exports/
+exports/
 *.onnx
 
 # Raw / Processed Corpus & Benchmark Artifacts (Protect evaluation data)
@@ -70,6 +86,8 @@ benchmarks/corpus/
 benchmarks/results/
 data/raw/
 data/processed/
+remaining-diff.txt
+scratch/
 
 # IDE & Editor Settings
 .vscode/

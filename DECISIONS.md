@@ -313,3 +313,22 @@ Adopt **Option 3: Deterministic Report Synthesizer with Unified SQLite Checkpoin
 - **Positive:** Zero scoring hallucination; mathematical consistency guaranteed; exact citation provenance preserved; lightweight single-file persistence in SQLite; clean separation of concerns; support for both machine-readable JSON and human-readable Markdown.
 - **Negative / Risks:** Complex cross-session analytics queries (e.g. "average score across 1,000 candidates") require inspecting SQLite checkpoint blobs rather than issuing relational SQL queries.
 - **Mitigation:** For local single-developer mock interviewing (v1), the unified checkpointer persistence is ideal and robust. When multi-tenant cross-session analytics are required in future phases, a dedicated analytics database or export pipeline can be added without altering the synthesizer contract.
+
+---
+
+### ADR-012: V1 Evaluation Architecture Freeze & AI Reliability Controls
+
+- **Status:** Accepted
+- **Date:** 2026-12-17
+- **Author(s):** Antigravity AI & Core Team
+
+#### Context & Problem Statement
+Controlled live benchmarking against Gemini 2.5 Flash (`Phase 8D.3C`, 42 ONNX cases, `max_retries=0`) showed strong semantic reasoning on structurally valid responses (`19/21 = 90.5%` valid-only tier agreement; `32/42 = 76.2%` selective simulated tier agreement vs `30/42 = 71.4%` deterministic), alongside `17` upstream HTTP `503` failures, `1` HTTP `429`, `1` `15s` timeout, and `2` Pydantic `schema_validation_error` rejections (`H26`, `H40`) whose field diagnostics were lost during exception sanitization.
+
+#### Decision & Rationale
+Freeze V1 official scoring on **`EvaluationMode.DETERMINISTIC`** while retaining `EvaluationMode.SHADOW` strictly for non-interfering diagnostics (see [docs/evaluation_architecture.md](docs/evaluation_architecture.md)). Reject `EVALUATION_MODE=hybrid` safely back to `DETERMINISTIC` until future Phase 8E+ authorization.
+
+Harden provider reliability across all Gemini calls:
+1. Shared wall-clock deadlines, `Retry-After` respect, permanent-quota fail-fast, and capped per-subsystem retry budgets (`RepositoryUnderstandingAgent` max 4 HTTP attempts, `ConversationalQuestionGenerator` max 3 total HTTP attempts preventing nested `4 x 2` multiplication, `GeminiSemanticJudge` max 2 HTTP attempts).
+2. Sanitized field-level `ValidationDiagnosticItem` reporting (never persisting raw input payloads or secrets).
+3. Thread-safe `ProviderAvailabilityGuard` suppressing repeated optional shadow requests during upstream outages without interrupting deterministic evaluation or question generation.
