@@ -17,6 +17,12 @@ class ClaimCategory(StrEnum):
     ERROR_HANDLING = "error_handling"
     DATA_FLOW = "data_flow"
     GENERAL_CONCEPT = "general_concept"
+    MOTIVATION = "motivation"
+    BENCHMARK = "benchmark"
+    HYPOTHETICAL = "hypothetical"
+    NEGATION = "negation"
+    UNCERTAINTY = "uncertainty"
+    CORRECTION = "correction"
 
 
 class ClaimVerdict(StrEnum):
@@ -26,6 +32,51 @@ class ClaimVerdict(StrEnum):
     CONTRADICTED = "contradicted"
     UNVERIFIED_INSUFFICIENT_EVIDENCE = "unverified_insufficient_evidence"
     GENERAL_KNOWLEDGE = "general_knowledge"
+
+
+class EvidenceBasis(StrEnum):
+    """Fine-grained epistemic classification distinguishing verification strength."""
+
+    VERIFIED_IMPLEMENTATION = "verified_implementation"
+    DOCUMENTED = "documented"
+    REASONABLE_INFERENCE = "reasonable_inference"
+    CANDIDATE_REPORTED = "candidate_reported"
+    INSUFFICIENT_EVIDENCE = "insufficient_evidence"
+    UNSUPPORTED = "unsupported"
+    CONTRADICTED = "contradicted"
+
+
+class EvaluationConfidence(StrEnum):
+    """Internal assessment of deterministic evaluator epistemic sufficiency."""
+
+    HIGH_CONFIDENCE = "high_confidence"
+    PARTIAL_CONFIDENCE = "partial_confidence"
+    SEMANTIC_REVIEW_REQUIRED = "semantic_review_required"
+    INSUFFICIENT_EVIDENCE = "insufficient_evidence"
+
+
+class SemanticReviewReason(StrEnum):
+    """Machine-readable diagnostic flags explaining why semantic review is warranted."""
+
+    AMBIGUOUS_CLAIM_SCOPE = "ambiguous_claim_scope"
+    CONFLICTING_EVIDENCE = "conflicting_evidence"
+    WEAK_EVIDENCE_SUPPORT = "weak_evidence_support"
+    MIXED_CORRECT_AND_INCORRECT = "mixed_correct_and_incorrect"
+    HYPOTHETICAL_REASONING = "hypothetical_reasoning"
+    UNCERTAIN_SEMANTIC_RELEVANCE = "uncertain_semantic_relevance"
+    COMPLEX_ENGINEERING_TRADEOFF = "complex_engineering_tradeoff"
+    UNRESOLVED_CONTRADICTION = "unresolved_contradiction"
+    INSUFFICIENT_REPOSITORY_CONTEXT = "insufficient_repository_context"
+    NEGATION_OR_CONTRAST_AMBIGUITY = "negation_or_contrast_ambiguity"
+    COEXISTING_TECH_NEEDS_SEMANTIC_CHECK = "coexisting_tech_needs_semantic_check"
+
+
+class EvaluationMode(StrEnum):
+    """Operational mode controlling deterministic vs future semantic evaluation."""
+
+    DETERMINISTIC = "deterministic"
+    SHADOW = "shadow"
+    HYBRID = "hybrid"
 
 
 class DiscrepancySeverity(StrEnum):
@@ -47,6 +98,26 @@ class ExtractedClaim(BaseModel):
     quote: str | None = Field(
         default=None, description="Direct quote from candidate answer supporting extraction"
     )
+    polarity: str = Field(
+        default="affirmative",
+        description="Clause polarity ('affirmative', 'negated', 'conditional', 'uncertain')",
+    )
+    role_scope: str | None = Field(
+        default=None,
+        description="Asserted subsystem/role scope (e.g. 'cache', 'database', 'events', 'auth')",
+    )
+    environment: str | None = Field(
+        default=None,
+        description="Asserted runtime environment ('local_dev', 'test', 'production', or None)",
+    )
+    is_exclusivity_claim: bool = Field(
+        default=False,
+        description="True when claim asserts exclusive usage ('only in', 'exclusively')",
+    )
+    is_retracted: bool = Field(
+        default=False,
+        description="True when claim states an earlier retracted error corrected in the same turn",
+    )
 
 
 class EvidenceCitation(BaseModel):
@@ -60,6 +131,14 @@ class EvidenceCitation(BaseModel):
     )
     snippet: str | None = Field(
         default=None, description="Direct code excerpt from repository context"
+    )
+    rationale: str | None = Field(
+        default=None,
+        description="Per-citation explanation tied strictly to this specific file/snippet",
+    )
+    evidence_basis: EvidenceBasis | None = Field(
+        default=None,
+        description="Epistemic strength of this specific citation",
     )
 
     @model_validator(mode="after")
@@ -112,6 +191,13 @@ class ClaimVerification(BaseModel):
     contradiction_detail: str | None = Field(
         default=None, description="Explanation of contradiction if verdict is CONTRADICTED"
     )
+    evidence_basis: EvidenceBasis | None = Field(
+        default=None,
+        description=(
+            "Fine-grained evidentiary distinction (verified implementation vs documented "
+            "vs inference vs candidate-reported vs insufficient vs unsupported vs contradicted)"
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_verdict_consistency(self) -> "ClaimVerification":
@@ -157,6 +243,15 @@ class DimensionScore(BaseModel):
     gaps: list[str] = Field(
         default_factory=list, description="Observed gaps or shortcomings in this dimension"
     )
+    applicable: bool = Field(
+        default=True,
+        description="False when this dimension is outside the asked question's scope",
+    )
+    weight: float = Field(
+        default=1.0,
+        ge=0.0,
+        description="Normalized contribution weight when aggregating applicable dimensions",
+    )
 
 
 class EvaluationDimensions(BaseModel):
@@ -176,17 +271,22 @@ class EvaluationDimensions(BaseModel):
     )
 
     def average_score(self) -> float:
-        """Arithmetic mean of the four dimensions on a 1.0-5.0 scale."""
-        return round(
-            (
-                self.technical_accuracy.score
-                + self.implementation_depth.score
-                + self.architectural_clarity.score
-                + self.edge_case_awareness.score
-            )
-            / 4.0,
-            2,
+        """Weighted mean across applicable dimensions on a 1.0-5.0 scale."""
+        dims = (
+            self.technical_accuracy,
+            self.implementation_depth,
+            self.architectural_clarity,
+            self.edge_case_awareness,
         )
+        applicable_dims = [d for d in dims if d.applicable]
+        if not applicable_dims:
+            applicable_dims = list(dims)
+        weights = [max(0.0, float(d.weight)) for d in applicable_dims]
+        total_w = sum(weights)
+        if total_w <= 0.0:
+            return round(sum(d.score for d in applicable_dims) / len(applicable_dims), 2)
+        weighted_sum = sum(d.score * w for d, w in zip(applicable_dims, weights, strict=False))
+        return round(weighted_sum / total_w, 2)
 
     def to_ten_scale(self) -> float:
         """Convert the average 1.0-5.0 score to a normalized 0.0-10.0 score."""
@@ -238,6 +338,28 @@ class EnhancedEvaluationResult(AnswerEvaluationResult):
     confidence_score: float = Field(
         default=1.0, ge=0.0, le=1.0, description="Evaluator confidence in the assessment"
     )
+    confidence_status: EvaluationConfidence = Field(
+        default=EvaluationConfidence.HIGH_CONFIDENCE,
+        description="Deterministic evaluation sufficiency category (not a probability)",
+    )
+    semantic_review_required: bool = Field(
+        default=False,
+        description="True when semantic ambiguity or mixed claims warrant LLM semantic review",
+    )
+    semantic_review_reasons: list[SemanticReviewReason] = Field(
+        default_factory=list,
+        description="Machine-readable triggers for semantic evaluation routing",
+    )
+    evaluation_mode: EvaluationMode = Field(
+        default=EvaluationMode.DETERMINISTIC,
+        description="Mode that produced official scores (deterministic operational in 8D.1)",
+    )
+    relevance_similarity: float | None = Field(
+        default=None,
+        ge=-1.0,
+        le=1.0,
+        description="Optional embedding relevance similarity between question and answer",
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -254,23 +376,32 @@ class EnhancedEvaluationResult(AnswerEvaluationResult):
                 depth_score = dims_raw.implementation_depth.score
                 avg_score = dims_raw.average_score()
             elif isinstance(dims_raw, dict):
-                t = dims_raw.get("technical_accuracy", {})
-                d = dims_raw.get("implementation_depth", {})
-                a = dims_raw.get("architectural_clarity", {})
-                e = dims_raw.get("edge_case_awareness", {})
-                tech_score = float(
-                    t.get("score", 3.0) if isinstance(t, dict) else getattr(t, "score", 3.0)
-                )
-                depth_score = float(
-                    d.get("score", 3.0) if isinstance(d, dict) else getattr(d, "score", 3.0)
-                )
-                arch_score = float(
-                    a.get("score", 3.0) if isinstance(a, dict) else getattr(a, "score", 3.0)
-                )
-                edge_score = float(
-                    e.get("score", 3.0) if isinstance(e, dict) else getattr(e, "score", 3.0)
-                )
-                avg_score = (tech_score + depth_score + arch_score + edge_score) / 4.0
+                raw_dims = [
+                    dims_raw.get("technical_accuracy", {}),
+                    dims_raw.get("implementation_depth", {}),
+                    dims_raw.get("architectural_clarity", {}),
+                    dims_raw.get("edge_case_awareness", {}),
+                ]
+
+                def _dim_val(d: Any, key: str, default: Any) -> Any:
+                    return d.get(key, default) if isinstance(d, dict) else getattr(d, key, default)
+
+                tech_score = float(_dim_val(raw_dims[0], "score", 3.0))
+                depth_score = float(_dim_val(raw_dims[1], "score", 3.0))
+                app_items = [
+                    (float(_dim_val(d, "score", 3.0)), float(_dim_val(d, "weight", 1.0)))
+                    for d in raw_dims
+                    if bool(_dim_val(d, "applicable", True))
+                ]
+                if not app_items:
+                    app_items = [
+                        (float(_dim_val(d, "score", 3.0)), 1.0) for d in raw_dims
+                    ]
+                total_w = sum(max(0.0, w) for _, w in app_items)
+                if total_w > 0.0:
+                    avg_score = sum(s * max(0.0, w) for s, w in app_items) / total_w
+                else:
+                    avg_score = sum(s for s, _ in app_items) / len(app_items)
             else:
                 tech_score, depth_score, avg_score = 3.0, 3.0, 3.0
 

@@ -43,6 +43,7 @@ def sanitize_untrusted_text(text: str) -> str:
             sanitized = sanitized.replace(delim, f"[ESCAPED: {neutralized_token}]")
     return sanitized
 
+
 # ---------------------------------------------------------------------------
 # Security & Integrity Directives
 # ---------------------------------------------------------------------------
@@ -161,11 +162,7 @@ def format_discrepancies_for_report(
 ) -> str:
     """Format detected discrepancies into structured, delimiter-bounded text."""
     if not discrepancies:
-        return (
-            f"{DISCREPANCIES_START}\n"
-            "(No codebase discrepancies detected)\n"
-            f"{DISCREPANCIES_END}"
-        )
+        return f"{DISCREPANCIES_START}\n(No codebase discrepancies detected)\n{DISCREPANCIES_END}"
 
     lines: list[str] = [DISCREPANCIES_START]
     for idx, disc in enumerate(discrepancies, 1):
@@ -258,3 +255,63 @@ def build_retry_questions_prompt(
         "Return ONLY valid JSON containing an array of RetryPracticeQuestion objects.",
     ]
     return "\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Phase 8E Optional AI Coaching Refinement Extension Contract (Inactive by Default)
+# ---------------------------------------------------------------------------
+COACHING_EXTENSION_BOUNDARY_NOTE = (
+    "Phase 8E official V1 reports are synthesized deterministically with zero LLM calls. "
+    "A future optional Gemini coaching prose refiner MUST obey these invariants: "
+    "(1) never alter official turn or overall scores, verdicts, evidence_basis, coverage status, "
+    "or contradiction labels; (2) operate strictly on bounded per-turn evidence excerpts, "
+    "rubric criteria, and untrusted candidate text sanitized via sanitize_untrusted_text(); "
+    "(3) preserve verified file paths and symbols verbatim without inventing dependencies; "
+    "(4) enforce bounded output tokens and safe Pydantic schema validation with deterministic "
+    "fallback on failure."
+)
+
+
+def build_optional_coaching_refinement_prompt(
+    repo_id: str,
+    turn_number: int,
+    question: str,
+    candidate_answer: str,
+    applicable_dimensions: list[str],
+    verified_evidence_refs: list[str],
+    official_score: float,
+) -> str:
+    """Build a bounded, sanitized prompt contract for optional future coaching refinement.
+
+    NOTE: This helper defines the offline prompt boundary only; V1 report synthesis
+    does not execute live Gemini calls.
+    """
+    safe_question = sanitize_untrusted_text(question.strip())
+    safe_answer = sanitize_untrusted_text(candidate_answer.strip())
+    safe_refs = [sanitize_untrusted_text(ref) for ref in verified_evidence_refs[:5]]
+    dims_str = ", ".join(applicable_dimensions) if applicable_dimensions else "general"
+    refs_str = (
+        "\n".join(f"- {ref}" for ref in safe_refs) if safe_refs else "- (No verified citations)"
+    )
+
+    return "\n".join(
+        [
+            REPORT_INJECTION_DIRECTIVE,
+            "",
+            f"{REPORT_CRITERIA_START}",
+            f"Repository: {repo_id}",
+            f"Turn Number: {turn_number}",
+            f"Official Locked Score (Immutable): {official_score:.1f}/10",
+            f"Applicable Dimensions: {dims_str}",
+            "Verified Evidence References:",
+            refs_str,
+            f"{REPORT_CRITERIA_END}",
+            "",
+            f"{INTERVIEW_TURNS_START}",
+            f"Question: {safe_question}",
+            f"Candidate Answer: {safe_answer}",
+            f"{INTERVIEW_TURNS_END}",
+            "",
+            "Refine only the coaching wording and answer outline prose using verified evidence.",
+        ]
+    )

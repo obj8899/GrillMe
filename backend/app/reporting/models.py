@@ -54,11 +54,20 @@ class DimensionSummary(BaseModel):
     rationale_summary: str | None = Field(
         default=None, description="Qualitative summary of performance in this dimension"
     )
+    applicable: bool = Field(
+        default=True,
+        description="False when no evaluated turns in this interview assessed this dimension",
+    )
+    assessed_turns: int = Field(
+        default=0,
+        ge=0,
+        description="Number of turns where this dimension was applicable and scored",
+    )
 
     @model_validator(mode="after")
     def populate_ten_scale_score(self) -> "DimensionSummary":
-        """Ensure ten_scale_score is populated from average_score if default 0.0."""
-        if self.ten_scale_score == 0.0 and self.average_score > 0.0:
+        """Ensure ten_scale_score is populated from average_score when applicable."""
+        if self.applicable and self.ten_scale_score == 0.0 and self.average_score > 0.0:
             self.ten_scale_score = round(self.average_score * 2.0, 1)
         return self
 
@@ -116,6 +125,161 @@ class DiscrepancyExplanation(BaseModel):
     remediation_advice: str = Field(
         ..., min_length=1, description="Concrete recommendation for studying the implementation"
     )
+    turn_number: int = Field(default=1, ge=1, description="1-based turn number where reported")
+    is_resolved: bool = Field(
+        default=False, description="Whether resolved cleanly by candidate in a later follow-up"
+    )
+    resolution_note: str | None = Field(
+        default=None, description="Explanation of how discrepancy was resolved or clarified"
+    )
+
+
+class SuggestedAnswerOutline(BaseModel):
+    """Question-scoped, evidence-grounded answer improvement structure."""
+
+    core_point: str = Field(default="", description="Direct core thesis answering the question")
+    supporting_repository_evidence: list[str] = Field(
+        default_factory=list, description="Verified repository files/symbols supporting the point"
+    )
+    technical_explanation: str = Field(
+        default="", description="Grounded mechanism or architectural explanation"
+    )
+    relevant_engineering_tradeoff: str | None = Field(
+        default=None, description="Applicable engineering tradeoff when relevant to question"
+    )
+    important_limitation: str | None = Field(
+        default=None, description="Relevant scope constraint or limitation when applicable"
+    )
+    illustrative_example_answer: str | None = Field(
+        default=None,
+        description="Concise illustrative example answer, populated only when evidence suffices",
+    )
+    evidence_sufficient_for_example: bool = Field(
+        default=False,
+        description="Whether verified evidence is sufficient for an illustrative example answer",
+    )
+    outline_note: str | None = Field(
+        default=None, description="Scope or evidence sufficiency note for candidate revision"
+    )
+
+
+class ExecutiveAssessment(BaseModel):
+    """Structured executive coaching overview of the completed interview."""
+
+    repository_identity: str = Field(
+        default="", description="Repository identifier and project name"
+    )
+    project_purpose: str | None = Field(default=None, description="Verified project purpose")
+    interview_type: str = Field(default="general", description="Selected interview track")
+    difficulty: str = Field(default="medium", description="Selected interview difficulty")
+    primary_questions_count: int = Field(default=0, ge=0, description="Primary questions asked")
+    follow_up_questions_count: int = Field(default=0, ge=0, description="Adaptive follow-ups asked")
+    total_evaluated_answers: int = Field(default=0, ge=0, description="Total evaluated responses")
+    overall_official_score: float = Field(
+        default=0.0, ge=0.0, le=10.0, description="Frozen deterministic official score"
+    )
+    demonstrated_strengths: list[str] = Field(
+        default_factory=list, description="Key strengths observed in answered concepts"
+    )
+    top_improvement_opportunity: str = Field(
+        default="", description="Highest-impact technical improvement priority"
+    )
+    coverage_limitations: list[str] = Field(
+        default_factory=list,
+        description="Honest scope limits distinguishing untested concepts from weaknesses",
+    )
+    recommended_next_priority: str = Field(
+        default="", description="Immediate concrete next revision focus"
+    )
+    is_limited_scope: bool = Field(
+        default=False, description="True when brief interview leaves major blueprint areas untested"
+    )
+
+
+class ConceptFinding(BaseModel):
+    """Personalized strength or gap finding tied to repository concepts and modules."""
+
+    concept_name: str = Field(..., min_length=1, description="Human-readable concept title")
+    stage: str = Field(default="", description="Candidate-facing interview stage label")
+    status: str = Field(default="", description="Finding status (demonstrated, partial, gap)")
+    understanding_level: str = Field(
+        default="", description="Observed understanding classification"
+    )
+    summary: str = Field(default="", description="Concise grounded coaching explanation")
+    supporting_modules: list[str] = Field(
+        default_factory=list, description="Verified repository modules/files"
+    )
+    evidence_references: list[str] = Field(
+        default_factory=list, description="Grounded code citations"
+    )
+    turn_numbers: list[int] = Field(default_factory=list, description="1-based turn indices")
+
+
+class ClaimReviewItem(BaseModel):
+    """Candidate-facing claim verification record preserving epistemic distinctions."""
+
+    claim_id: str = Field(default="", description="Claim identifier within turn")
+    turn_number: int = Field(..., ge=1, description="1-based turn number")
+    topic: str = Field(default="", description="Investigation topic")
+    statement: str = Field(default="", description="Extracted candidate technical assertion")
+    category: str = Field(default="", description="Claim category")
+    evidence_basis: str = Field(
+        default="insufficient_evidence",
+        description="Epistemic verification classification (EvidenceBasis)",
+    )
+    verdict: str = Field(
+        default="unverified_insufficient_evidence", description="Claim verification verdict"
+    )
+    explanation: str = Field(default="", description="Concise grounding explanation")
+    evidence_references: list[str] = Field(default_factory=list, description="Grounded citations")
+    is_retracted_or_resolved: bool = Field(
+        default=False, description="True when retracted or resolved in later turn"
+    )
+    resolution_note: str | None = Field(
+        default=None, description="Context explaining resolution or retraction"
+    )
+
+
+class StageCoverageSummary(BaseModel):
+    """Coverage summary for a single hybrid interview methodology stage."""
+
+    stage_id: str = Field(default="", description="Internal stage key")
+    stage_name: str = Field(default="", description="Candidate-facing stage label")
+    total_planned_concepts: int = Field(default=0, ge=0)
+    explored_concepts: int = Field(default=0, ge=0)
+    understood_concepts: int = Field(default=0, ge=0)
+    partial_or_clarification_concepts: int = Field(default=0, ge=0)
+    untested_concepts: int = Field(default=0, ge=0)
+    coverage_status: str = Field(
+        default="untested", description="covered, partially_covered, untested"
+    )
+    explored_concept_names: list[str] = Field(default_factory=list)
+    untested_concept_names: list[str] = Field(default_factory=list)
+
+
+class InterviewCoverageAnalysis(BaseModel):
+    """5-stage blueprint coverage accounting separated from session completion."""
+
+    stages: list[StageCoverageSummary] = Field(default_factory=list)
+    total_planned_concepts: int = Field(default=0, ge=0)
+    explored_concepts_count: int = Field(default=0, ge=0)
+    untested_concepts_count: int = Field(default=0, ge=0)
+    untested_concepts: list[str] = Field(default_factory=list)
+    session_completion_summary: str = Field(default="")
+    coverage_note: str = Field(default="")
+
+
+class RevisionRoadmapItem(BaseModel):
+    """Prioritized post-interview study and practice recommendation."""
+
+    priority: int = Field(..., ge=1, description="1-based priority rank")
+    topic_or_concept: str = Field(..., min_length=1, description="Target concept or component")
+    why_it_matters: str = Field(default="", description="Impact derived from interview findings")
+    target_files_or_modules: list[str] = Field(
+        default_factory=list, description="Exact repository files or modules to inspect"
+    )
+    what_to_review_and_practice: str = Field(default="", description="Concrete study action")
+    verification_goal: str = Field(default="", description="Observable skill target")
 
 
 class RetryPracticeQuestion(BaseModel):
@@ -136,6 +300,15 @@ class RetryPracticeQuestion(BaseModel):
     code_reference_file: str | None = Field(
         default=None, description="Repository file candidate should study"
     )
+    target_concept: str = Field(default="", description="Human-readable concept target")
+    reason_for_retry: str = Field(default="", description="Coaching rationale for practicing this")
+    relevant_turn_number: int = Field(default=1, ge=1, description="Originating turn index")
+    expected_learning_objective: str = Field(
+        default="", description="Key understanding point to establish"
+    )
+    is_extension_question: bool = Field(
+        default=False, description="True when deeper extension prompt for strong answer"
+    )
 
 
 class TurnScorecard(BaseModel):
@@ -154,6 +327,41 @@ class TurnScorecard(BaseModel):
     )
     key_strengths: list[str] = Field(default_factory=list, description="Strengths observed in turn")
     key_gaps: list[str] = Field(default_factory=list, description="Shortcomings observed in turn")
+    question_id: str = Field(default="", description="Stable candidate-facing turn label")
+    primary_turn_number: int = Field(default=1, ge=1, description="1-based primary question index")
+    follow_up_position: int = Field(
+        default=0, ge=0, description="0 for primary turn, 1..N for follow-up sequence"
+    )
+    full_candidate_answer: str = Field(
+        default="", description="Complete untruncated candidate response"
+    )
+    applicable_dimensions: list[str] = Field(
+        default_factory=list, description="Rubric dimensions applicable to this question"
+    )
+    explained_correctly: list[str] = Field(
+        default_factory=list, description="Accurate points explained by candidate"
+    )
+    missing_reasoning: list[str] = Field(
+        default_factory=list, description="Expected reasoning missing from response"
+    )
+    incorrect_statements: list[str] = Field(
+        default_factory=list, description="Contradicted or inaccurate technical assertions"
+    )
+    unsupported_claims: list[str] = Field(
+        default_factory=list, description="Unverified assertions lacking repository evidence"
+    )
+    relevant_evidence: list[str] = Field(
+        default_factory=list, description="Formatted grounded code citations"
+    )
+    recommended_improvement: str = Field(
+        default="", description="Actionable question-scoped coaching improvement"
+    )
+    suggested_answer_outline: SuggestedAnswerOutline | None = Field(
+        default=None, description="Evidence-grounded answer improvement structure"
+    )
+    related_concepts_to_revise: list[str] = Field(
+        default_factory=list, description="Related concepts/modules to review"
+    )
 
 
 class ComprehensiveReport(BaseModel):
@@ -215,6 +423,38 @@ class ComprehensiveReport(BaseModel):
     # Turn-by-turn Scorecard
     turn_scorecards: list[TurnScorecard] = Field(
         default_factory=list, description="Chronological record of turn evaluations"
+    )
+
+    # Phase 8E Personalized Coaching Extensions (Additive & Backward-Compatible)
+    report_version: str = Field(default="8e.1", description="Report contract version")
+    interview_type: str = Field(default="general", description="Configured interview track")
+    difficulty: str = Field(default="medium", description="Configured interview difficulty")
+    primary_questions_count: int = Field(
+        default=0, ge=0, description="Count of primary interview questions asked"
+    )
+    follow_up_questions_count: int = Field(
+        default=0, ge=0, description="Count of adaptive follow-up questions asked"
+    )
+    repository_version: dict[str, Any] = Field(
+        default_factory=dict, description="Indexed repository version metadata"
+    )
+    executive_assessment: ExecutiveAssessment | None = Field(
+        default=None, description="Structured executive interview coaching summary"
+    )
+    concept_strengths: list[ConceptFinding] = Field(
+        default_factory=list, description="Demonstrated concept strengths grounded in evidence"
+    )
+    concept_gaps: list[ConceptFinding] = Field(
+        default_factory=list, description="Observed knowledge gaps or partial explanations"
+    )
+    claim_reviews: list[ClaimReviewItem] = Field(
+        default_factory=list, description="Epistemic verification review of candidate claims"
+    )
+    coverage_analysis: InterviewCoverageAnalysis | None = Field(
+        default=None, description="5-stage blueprint coverage accounting"
+    )
+    revision_roadmap: list[RevisionRoadmapItem] = Field(
+        default_factory=list, description="Prioritized repository revision plan"
     )
 
     @model_validator(mode="before")
