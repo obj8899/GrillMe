@@ -141,16 +141,10 @@ class ChromaVectorStore(VectorStore):
 
                 raw_start = meta_dict.get("start_line")
                 start_line = (
-                    int(raw_start)
-                    if raw_start is not None and int(raw_start) > 0
-                    else None
+                    int(raw_start) if raw_start is not None and int(raw_start) > 0 else None
                 )
                 raw_end = meta_dict.get("end_line")
-                end_line = (
-                    int(raw_end)
-                    if raw_end is not None and int(raw_end) > 0
-                    else None
-                )
+                end_line = int(raw_end) if raw_end is not None and int(raw_end) > 0 else None
 
                 results.append(
                     QueryResult(
@@ -187,9 +181,7 @@ class ChromaVectorStore(VectorStore):
 
             return count
         except Exception as exc:
-            raise VectorStoreError(
-                f"ChromaDB deletion failed for repo '{repo_id}': {exc}"
-            ) from exc
+            raise VectorStoreError(f"ChromaDB deletion failed for repo '{repo_id}': {exc}") from exc
 
     def get_repo_chunk_ids(self, repo_id: str) -> list[str]:
         """Return all chunk IDs currently stored for a specific repository."""
@@ -263,3 +255,108 @@ class ChromaVectorStore(VectorStore):
             raise VectorStoreError(
                 f"ChromaDB language lookup failed for repo '{repo_id}': {exc}"
             ) from exc
+
+    def get_repo_metadata_summary(self, repo_id: str) -> dict[str, Any]:
+        """Return indexed version hashes, commit SHAs, and file paths from Chroma metadata."""
+        import hashlib
+
+        collection = self._get_collection()
+        normalized_repo = repo_id.strip().lower()
+        try:
+            existing = collection.get(where={"repo_id": normalized_repo}, include=["metadatas"])
+            ids = sorted(existing.get("ids") or []) if existing else []
+            metas = (existing.get("metadatas") or []) if existing else []
+
+            content_hashes: set[str] = set()
+            commit_shas: set[str] = set()
+            file_paths: set[str] = set()
+            stored_fingerprints: set[str] = set()
+
+            for meta in metas:
+                if not isinstance(meta, dict):
+                    continue
+                if meta.get("repo_content_hash"):
+                    content_hashes.add(str(meta["repo_content_hash"]))
+                if meta.get("commit_sha"):
+                    commit_shas.add(str(meta["commit_sha"]))
+                if meta.get("file_path"):
+                    file_paths.add(str(meta["file_path"]))
+                if meta.get("index_fingerprint"):
+                    stored_fingerprints.add(str(meta["index_fingerprint"]))
+
+            if len(stored_fingerprints) == 1:
+                fingerprint: str | None = next(iter(stored_fingerprints))
+            elif ids:
+                fingerprint = hashlib.sha256(",".join(ids).encode("utf-8")).hexdigest()
+            else:
+                fingerprint = None
+
+            return {
+                "repo_id": normalized_repo,
+                "chunk_count": len(ids),
+                "index_fingerprint": fingerprint,
+                "content_hashes": sorted(content_hashes),
+                "commit_shas": sorted(commit_shas),
+                "file_paths": sorted(file_paths),
+            }
+        except Exception as exc:
+            raise VectorStoreError(
+                f"ChromaDB metadata summary failed for repo '{repo_id}': {exc}"
+            ) from exc
+
+    def get_chunks_by_file_paths(self, repo_id: str, file_paths: list[str]) -> list[QueryResult]:
+        """Fetch stored chunks matching exact file_path metadata within a repository."""
+        clean_paths = [p.replace("\\", "/").lstrip("./") for p in file_paths if p and p.strip()]
+        if not clean_paths:
+            return []
+
+        collection = self._get_collection()
+        normalized_repo = repo_id.strip().lower()
+        try:
+            where_clause: dict[str, Any] = {
+                "$and": [
+                    {"repo_id": normalized_repo},
+                    {"file_path": {"$in": clean_paths}},
+                ]
+            }
+            existing = collection.get(
+                where=cast(Any, where_clause),
+                include=["documents", "metadatas"],
+            )
+            ids = (existing.get("ids") or []) if existing else []
+            docs = (existing.get("documents") or []) if existing else []
+            metas = (existing.get("metadatas") or []) if existing else []
+
+            results: list[QueryResult] = []
+            for chunk_id, doc, meta in zip(ids, docs, metas, strict=False):
+                m = meta if isinstance(meta, dict) else {}
+                sym_raw = m.get("symbol_name")
+                start_raw = m.get("start_line")
+                end_raw = m.get("end_line")
+                results.append(
+                    QueryResult(
+                        chunk_id=str(chunk_id),
+                        repo_id=str(m.get("repo_id", normalized_repo)),
+                        file_path=str(m.get("file_path", "unknown")),
+                        language=str(m.get("language", "text")),
+                        chunk_type=str(m.get("chunk_type", "text_block")),
+                        symbol_name=str(sym_raw) if sym_raw else None,
+                        start_line=(
+                            int(start_raw)
+                            if isinstance(start_raw, (int, float)) and start_raw > 0
+                            else None
+                        ),
+                        end_line=(
+                            int(end_raw)
+                            if isinstance(end_raw, (int, float)) and end_raw > 0
+                            else None
+                        ),
+                        content=str(doc or ""),
+                        distance=0.15,
+                        score=0.85,
+                        metadata=dict(m),
+                    )
+                )
+            return results
+        except Exception:
+            return []

@@ -22,10 +22,12 @@ def create_in_memory_zip(file_map: dict[str, bytes]) -> bytes:
 
 def test_safe_extraction_normal_archive() -> None:
     """Normal GitHub zipball prefix is stripped and files are safely extracted."""
-    zip_bytes = create_in_memory_zip({
-        "myorg-myrepo-a1b2c3d/README.md": b"# My Repo",
-        "myorg-myrepo-a1b2c3d/src/main.py": b"print('hello')",
-    })
+    zip_bytes = create_in_memory_zip(
+        {
+            "myorg-myrepo-a1b2c3d/README.md": b"# My Repo",
+            "myorg-myrepo-a1b2c3d/src/main.py": b"print('hello')",
+        }
+    )
 
     with tempfile.TemporaryDirectory() as tmp_dir_str:
         tmp_dir = Path(tmp_dir_str)
@@ -43,11 +45,13 @@ def test_safe_extraction_normal_archive() -> None:
 
 def test_zip_slip_path_traversal_is_neutralized() -> None:
     """Path traversal attacks attempting to escape the sandbox directory are skipped."""
-    zip_bytes = create_in_memory_zip({
-        "myorg-myrepo-a1b2c3d/safe.py": b"# Safe",
-        "myorg-myrepo-a1b2c3d/../../evil.py": b"# Malicious",
-        "../outside.py": b"# Malicious 2",
-    })
+    zip_bytes = create_in_memory_zip(
+        {
+            "myorg-myrepo-a1b2c3d/safe.py": b"# Safe",
+            "myorg-myrepo-a1b2c3d/../../evil.py": b"# Malicious",
+            "../outside.py": b"# Malicious 2",
+        }
+    )
 
     with tempfile.TemporaryDirectory() as tmp_dir_str:
         tmp_dir = Path(tmp_dir_str)
@@ -77,9 +81,11 @@ def test_file_count_limit_exceeded() -> None:
 
 def test_total_unpacked_size_limit_exceeded() -> None:
     """When unpacked archive exceeds max_total_bytes, RepoLimitExceededError is raised."""
-    zip_bytes = create_in_memory_zip({
-        "prefix/large.bin": b"x" * 5000,
-    })
+    zip_bytes = create_in_memory_zip(
+        {
+            "prefix/large.bin": b"x" * 5000,
+        }
+    )
 
     with tempfile.TemporaryDirectory() as tmp_dir_str:
         tmp_dir = Path(tmp_dir_str)

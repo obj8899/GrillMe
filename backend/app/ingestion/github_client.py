@@ -67,9 +67,7 @@ def parse_and_validate_github_url(url: str) -> tuple[str, str]:
 
     parts = path.split("/")
     if len(parts) != 2:
-        raise InvalidRepoUrlError(
-            f"Expected URL path format '/owner/repo', but got '/{path}'."
-        )
+        raise InvalidRepoUrlError(f"Expected URL path format '/owner/repo', but got '/{path}'.")
 
     owner, repo = parts[0].strip(), parts[1].strip()
 
@@ -81,9 +79,7 @@ def parse_and_validate_github_url(url: str) -> tuple[str, str]:
         raise InvalidRepoUrlError("Both repository owner and name must be non-empty.")
 
     if not GITHUB_IDENTIFIER_PATTERN.match(owner) or not GITHUB_IDENTIFIER_PATTERN.match(repo):
-        raise InvalidRepoUrlError(
-            f"Invalid characters in owner '{owner}' or repo '{repo}'."
-        )
+        raise InvalidRepoUrlError(f"Invalid characters in owner '{owner}' or repo '{repo}'.")
 
     if owner in (".", "..") or repo in (".", ".."):
         raise InvalidRepoUrlError("Invalid path traversal sequence in repository identifier.")
@@ -163,9 +159,7 @@ class GitHubClient:
             stars=data.get("stargazers_count", 0),
         )
 
-    async def download_repo_zipball(
-        self, owner: str, repo: str, ref: str
-    ) -> bytes:
+    async def download_repo_zipball(self, owner: str, repo: str, ref: str) -> bytes:
         """Streamingly download repository zipball while enforcing size limits."""
         url = f"{self.api_base}/repos/{owner}/{repo}/zipball/{ref}"
 
@@ -252,7 +246,7 @@ def extract_zipball_safely(
                 raw_filename = member.filename
                 # Strip prefix to get clean relative path inside repo
                 if prefix and raw_filename.startswith(prefix):
-                    relative_path_str = raw_filename[len(prefix):]
+                    relative_path_str = raw_filename[len(prefix) :]
                 else:
                     relative_path_str = raw_filename
 

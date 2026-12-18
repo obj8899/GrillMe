@@ -111,6 +111,4 @@ class IngestionResponse(BaseModel):
         ..., description="Total structured chunks produced across all files"
     )
     warnings: list[str] = Field(default_factory=list, description="Warnings encountered during run")
-    duration_ms: float | None = Field(
-        None, description="Processing duration in milliseconds"
-    )
+    duration_ms: float | None = Field(None, description="Processing duration in milliseconds")

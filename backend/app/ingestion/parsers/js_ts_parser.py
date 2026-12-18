@@ -1,5 +1,7 @@
 """Syntax-aware JavaScript and TypeScript parser using Tree-sitter."""
 
+import threading
+from bisect import bisect_left
 from pathlib import Path
 
 import tree_sitter_javascript
@@ -26,6 +28,7 @@ class JavaScriptTypeScriptParser(BaseCodeParser):
         self.js_parser = Parser(self.js_lang)
         self.ts_parser = Parser(self.ts_lang)
         self.tsx_parser = Parser(self.tsx_lang)
+        self._parse_lock = threading.Lock()
 
     def can_parse(self, language: str) -> bool:
         return language in ("javascript", "typescript")
@@ -38,7 +41,18 @@ class JavaScriptTypeScriptParser(BaseCodeParser):
             return self.ts_parser
         return self.js_parser
 
-    def _extract_symbol_info(self, node: Node) -> tuple[str | None, str]:
+    @staticmethod
+    def _decode_node_text(node: Node | None, source_bytes: bytes) -> str | None:
+        """Decode identifier text safely via byte slice without invoking Tree-sitter .text."""
+        if node is None:
+            return None
+        start_b = int(node.start_byte)
+        end_b = int(node.end_byte)
+        if end_b <= start_b or start_b < 0 or end_b > len(source_bytes):
+            return None
+        return source_bytes[start_b:end_b].decode("utf-8", errors="replace")
+
+    def _extract_symbol_info(self, node: Node, source_bytes: bytes) -> tuple[str | None, str]:
         """Determine symbol name and chunk type ('function' or 'class') from an AST node."""
         actual_node = node
 
@@ -50,13 +64,11 @@ class JavaScriptTypeScriptParser(BaseCodeParser):
 
         if actual_node.type == "function_declaration":
             name_node = actual_node.child_by_field_name("name")
-            name = name_node.text.decode("utf-8") if name_node and name_node.text else None
-            return name, "function"
+            return self._decode_node_text(name_node, source_bytes), "function"
 
         elif actual_node.type == "class_declaration":
             name_node = actual_node.child_by_field_name("name")
-            name = name_node.text.decode("utf-8") if name_node and name_node.text else None
-            return name, "class"
+            return self._decode_node_text(name_node, source_bytes), "class"
 
         elif actual_node.type in ("lexical_declaration", "variable_declaration"):
             # Check for const myFunc = () => { ... } or const Comp = function() { ... }
@@ -65,12 +77,7 @@ class JavaScriptTypeScriptParser(BaseCodeParser):
                     val_node = child.child_by_field_name("value")
                     if val_node and val_node.type in ("arrow_function", "function_expression"):
                         name_node = child.child_by_field_name("name")
-                        name = (
-                            name_node.text.decode("utf-8")
-                            if name_node and name_node.text
-                            else None
-                        )
-                        return name, "function"
+                        return self._decode_node_text(name_node, source_bytes), "function"
 
         return None, "module"
 
@@ -84,14 +91,30 @@ class JavaScriptTypeScriptParser(BaseCodeParser):
         if total_lines == 0:
             return []
 
+        source_bytes = content.encode("utf-8")
+        newline_offsets = [idx for idx, byte_val in enumerate(source_bytes) if byte_val == 10]
         parser = self._select_parser(context.file_path, context.language)
-        try:
-            tree = parser.parse(content.encode("utf-8"))
-        except Exception:
-            return self.fallback.parse(content, context)
 
-        root = tree.root_node
-        if not root or not root.children:
+        # Compute line spans using start_byte/end_byte rather than node.start_point/end_point
+        # to avoid native Tree-sitter C Point access violations on Windows Python 3.13.
+        extracted_nodes: list[tuple[str | None, str, int, int]] = []
+        try:
+            with self._parse_lock:
+                tree = parser.parse(source_bytes)
+                root = tree.root_node
+                if not root or not root.children:
+                    return self.fallback.parse(content, context)
+
+                for node in root.children:
+                    symbol_name, chunk_type = self._extract_symbol_info(node, source_bytes)
+                    if chunk_type in ("function", "class"):
+                        start_byte = int(node.start_byte)
+                        end_byte = int(node.end_byte)
+                        start = bisect_left(newline_offsets, start_byte) + 1
+                        end_target = max(start_byte, end_byte - 1)
+                        end = bisect_left(newline_offsets, end_target) + 1
+                        extracted_nodes.append((symbol_name, chunk_type, start, end))
+        except Exception:
             return self.fallback.parse(content, context)
 
         chunks: list[CodeChunk] = []
@@ -102,31 +125,26 @@ class JavaScriptTypeScriptParser(BaseCodeParser):
             end_idx = min(total_lines, end_line)
             return "\n".join(lines[start_idx:end_idx]).strip()
 
-        # Iterate top-level AST nodes
-        for node in root.children:
-            symbol_name, chunk_type = self._extract_symbol_info(node)
-            if chunk_type in ("function", "class"):
-                start = node.start_point.row + 1
-                end = node.end_point.row + 1
-                chunk_code = extract_slice(start, end)
-                if chunk_code:
-                    chunks.append(
-                        CodeChunk(
-                            repo_owner=context.repo_owner,
-                            repo_name=context.repo_name,
-                            repo_url=context.repo_url,
-                            branch_or_commit=context.branch_or_commit,
-                            file_path=context.file_path,
-                            language=context.language,
-                            content=chunk_code,
-                            chunk_index=len(chunks),
-                            start_line=start,
-                            end_line=end,
-                            symbol_name=symbol_name,
-                            chunk_type=chunk_type,
-                        )
+        for symbol_name, chunk_type, start, end in extracted_nodes:
+            chunk_code = extract_slice(start, end)
+            if chunk_code:
+                chunks.append(
+                    CodeChunk(
+                        repo_owner=context.repo_owner,
+                        repo_name=context.repo_name,
+                        repo_url=context.repo_url,
+                        branch_or_commit=context.branch_or_commit,
+                        file_path=context.file_path,
+                        language=context.language,
+                        content=chunk_code,
+                        chunk_index=len(chunks),
+                        start_line=start,
+                        end_line=end,
+                        symbol_name=symbol_name,
+                        chunk_type=chunk_type,
                     )
-                    covered_lines.update(range(start, end + 1))
+                )
+                covered_lines.update(range(start, end + 1))
 
         # Extract remaining top-level module statements (imports, exports, configs)
         uncovered_lines = sorted(set(range(1, total_lines + 1)) - covered_lines)
@@ -165,7 +183,7 @@ class JavaScriptTypeScriptParser(BaseCodeParser):
                     )
 
         # Normalize ordering and sequential indexing
-        chunks.sort(key=lambda c: (c.start_line or 0))
+        chunks.sort(key=lambda c: c.start_line or 0)
         for idx, chunk in enumerate(chunks):
             chunks[idx] = chunk.model_copy(update={"chunk_index": idx})
 

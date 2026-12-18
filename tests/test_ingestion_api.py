@@ -74,7 +74,7 @@ def test_ingest_successful_flow(client: TestClient) -> None:
         assert data["repository"]["stars"] == 42
         assert data["files_discovered"] == 5
         assert data["files_selected"] == 3  # README.md, main.py, client.ts
-        assert data["files_skipped"] == 2   # node_modules and logo.png
+        assert data["files_skipped"] == 2  # node_modules and logo.png
         assert data["chunks_produced"] >= 3
         assert isinstance(data["duration_ms"], (int, float))
         assert data["duration_ms"] > 0
@@ -122,21 +122,24 @@ def test_ingest_empty_repo_returns_422(client: TestClient) -> None:
 
 def test_ingest_repo_limit_exceeded_returns_413(client: TestClient) -> None:
     """Oversized repository returns HTTP 413 Payload Too Large."""
-    with patch(
-        "backend.app.ingestion.github_client.GitHubClient.get_repo_metadata",
-        new_callable=AsyncMock,
-        return_value=RepoMetadata(
-            owner="huge",
-            name="repo",
-            full_name="huge/repo",
-            url="https://github.com/huge/repo",
-            default_branch="main",
+    with (
+        patch(
+            "backend.app.ingestion.github_client.GitHubClient.get_repo_metadata",
+            new_callable=AsyncMock,
+            return_value=RepoMetadata(
+                owner="huge",
+                name="repo",
+                full_name="huge/repo",
+                url="https://github.com/huge/repo",
+                default_branch="main",
+            ),
         ),
-    ), patch(
-        "backend.app.ingestion.github_client.GitHubClient.download_repo_zipball",
-        new_callable=AsyncMock,
-        side_effect=RepoLimitExceededError(
-            "Repository archive size exceeds limit of 52428800 bytes."
+        patch(
+            "backend.app.ingestion.github_client.GitHubClient.download_repo_zipball",
+            new_callable=AsyncMock,
+            side_effect=RepoLimitExceededError(
+                "Repository archive size exceeds limit of 52428800 bytes."
+            ),
         ),
     ):
         response = client.post(

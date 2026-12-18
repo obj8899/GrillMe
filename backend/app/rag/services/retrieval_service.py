@@ -110,6 +110,20 @@ class RetrievalService:
             duration_ms=duration_ms,
         )
 
+    def fetch_by_file_paths(self, repo_id: str, file_paths: list[str]) -> list[Any]:
+        """Safely retrieve stored chunks matching explicit file paths when supported."""
+        if not file_paths:
+            return []
+        try:
+            canonical_id = self.resolve_repo_id(repo_id=repo_id)
+            lookup_fn = getattr(self.vector_store, "get_chunks_by_file_paths", None)
+            if callable(lookup_fn):
+                res = lookup_fn(canonical_id, file_paths)
+                return list(res) if isinstance(res, list) else []
+        except Exception:
+            return []
+        return []
+
     def get_status(
         self,
         repo_id: str | None = None,

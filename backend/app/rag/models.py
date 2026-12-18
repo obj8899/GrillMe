@@ -61,9 +61,7 @@ class SearchResponse(BaseModel):
     results: list[QueryResult] = Field(
         default_factory=list, description="Ranked list of relevant code chunks"
     )
-    duration_ms: float | None = Field(
-        default=None, description="Search duration in milliseconds"
-    )
+    duration_ms: float | None = Field(default=None, description="Search duration in milliseconds")
 
 
 class IndexRequest(BaseModel):
@@ -88,8 +86,10 @@ class IndexResponse(BaseModel):
     stale_chunks_purged: int = Field(
         default=0, description="Total stale chunks removed during reconciliation"
     )
-    duration_ms: float | None = Field(
-        default=None, description="Indexing duration in milliseconds"
+    duration_ms: float | None = Field(default=None, description="Indexing duration in milliseconds")
+    index_fingerprint: str | None = Field(
+        default=None,
+        description="Deterministic SHA-256 fingerprint of the indexed chunk set",
     )
 
 

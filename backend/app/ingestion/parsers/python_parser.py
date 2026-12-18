@@ -200,7 +200,7 @@ class PythonParser(BaseCodeParser):
                     )
 
         # Sort chunks by start_line and normalize chunk indices
-        chunks.sort(key=lambda c: (c.start_line or 0))
+        chunks.sort(key=lambda c: c.start_line or 0)
         for idx, chunk in enumerate(chunks):
             # Re-index to ensure strictly sequential indices
             chunks[idx] = chunk.model_copy(update={"chunk_index": idx})

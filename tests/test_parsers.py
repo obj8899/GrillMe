@@ -135,7 +135,7 @@ def test_javascript_structural_extraction() -> None:
     parser = JavaScriptTypeScriptParser()
     ctx = make_context("utils.js", "javascript")
 
-    code = '''import lodash from 'lodash';
+    code = """import lodash from 'lodash';
 
 export class UserService {
     getUser(id) {
@@ -150,7 +150,7 @@ export function formatUserName(user) {
 const calculateDiscount = (price, rate) => {
     return price * rate;
 };
-'''
+"""
     chunks = parser.parse(code, ctx)
     assert len(chunks) >= 3
 
@@ -165,7 +165,7 @@ def test_typescript_tsx_extraction() -> None:
     parser = JavaScriptTypeScriptParser()
     ctx = make_context("components/Button.tsx", "typescript")
 
-    code = '''import React from 'react';
+    code = """import React from 'react';
 
 interface ButtonProps {
     label: string;
@@ -181,7 +181,7 @@ export class ModalComponent extends React.Component {
         return <div>Modal</div>;
     }
 }
-'''
+"""
     chunks = parser.parse(code, ctx)
     assert len(chunks) >= 2
 
@@ -205,3 +205,68 @@ def test_parser_registry_selection() -> None:
 
     fallback_parser = registry.get_parser("rust")
     assert isinstance(fallback_parser, FallbackTextChunker)
+
+
+def test_typescript_multi_export_types_classes_and_accurate_lines() -> None:
+    """TS parser safely handles multiple exported types, classes, and functions."""
+    parser = JavaScriptTypeScriptParser()
+    ctx = make_context("src/api/client.ts", "typescript")
+
+    lines = [
+        "export type HealthStatus = 'ok' | 'degraded';",
+        "export type Payload = {",
+        "  status: HealthStatus;",
+        "  count: number;",
+        "};",
+        "",
+        "export class ApiClientError extends Error {",
+        "  status: number;",
+        "  constructor(status: number, message: string) {",
+        "    super(message);",
+        "    this.status = status;",
+        "  }",
+        "}",
+        "",
+    ]
+    for i in range(18):
+        lines.extend(
+            [
+                f"export function validateItem{i}(input: Payload): boolean {{",
+                f"  return input.count >= {i};",
+                "}",
+                "",
+            ]
+        )
+
+    code = "\n".join(lines)
+    chunks = parser.parse(code, ctx)
+
+    cls_chunk = next(c for c in chunks if c.symbol_name == "ApiClientError")
+    assert cls_chunk.chunk_type == "class"
+    assert cls_chunk.start_line == 7
+    assert cls_chunk.end_line == 13
+
+    for i in range(18):
+        fn_chunk = next(c for c in chunks if c.symbol_name == f"validateItem{i}")
+        assert fn_chunk.chunk_type == "function"
+        assert fn_chunk.start_line is not None and fn_chunk.end_line is not None
+        assert fn_chunk.end_line == fn_chunk.start_line + 2
+        assert f"validateItem{i}" in fn_chunk.content
+
+
+def test_typescript_crlf_line_endings_preserve_chunk_boundaries() -> None:
+    """TS parser computes exact 1-based line ranges on Windows CRLF inputs."""
+    parser = JavaScriptTypeScriptParser()
+    ctx = make_context("src/service.ts", "typescript")
+
+    code = (
+        "import { ok } from './util';\r\n\r\n"
+        "export function checkStatus(flag: boolean): boolean {\r\n"
+        "  return ok(flag);\r\n"
+        "}\r\n"
+    )
+    chunks = parser.parse(code, ctx)
+    fn_chunk = next(c for c in chunks if c.symbol_name == "checkStatus")
+    assert fn_chunk.start_line == 3
+    assert fn_chunk.end_line == 5
+    assert "return ok(flag);" in fn_chunk.content

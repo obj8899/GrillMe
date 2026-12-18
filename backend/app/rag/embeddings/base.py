@@ -51,4 +51,3 @@ class BaseEmbeddingProvider(ABC):
     def model_name(self) -> str:
         """Identifier of the underlying embedding model."""
         pass
-

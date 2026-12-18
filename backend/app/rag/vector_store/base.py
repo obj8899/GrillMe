@@ -125,3 +125,40 @@ class VectorStore(ABC):
     def get_repo_languages(self, repo_id: str) -> list[str]:
         """Return distinct programming languages indexed for a repository."""
         pass
+
+    def get_repo_metadata_summary(self, repo_id: str) -> dict[str, Any]:
+        """Return version and file metadata summary for an indexed repository.
+
+        Default implementation derives a deterministic index_fingerprint from
+        get_repo_chunk_ids() without requiring subclasses to override.
+        """
+        import hashlib
+
+        chunk_ids = sorted(self.get_repo_chunk_ids(repo_id))
+        fingerprint = (
+            hashlib.sha256(",".join(chunk_ids).encode("utf-8")).hexdigest()
+            if chunk_ids
+            else None
+        )
+        file_paths = sorted(
+            {
+                cid.split(":")[1]
+                for cid in chunk_ids
+                if len(cid.split(":")) >= 2 and cid.split(":")[1]
+            }
+        )
+        return {
+            "repo_id": repo_id.strip().lower(),
+            "chunk_count": len(chunk_ids),
+            "index_fingerprint": fingerprint,
+            "content_hashes": [],
+            "commit_shas": [],
+            "file_paths": file_paths,
+        }
+
+    def get_chunks_by_file_paths(
+        self, repo_id: str, file_paths: list[str]
+    ) -> list[QueryResult]:
+        """Optional metadata lookup returning chunks matching exact repository file paths."""
+        _ = (repo_id, file_paths)
+        return []

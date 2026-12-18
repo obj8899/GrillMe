@@ -1,9 +1,11 @@
 """API routes for RAG indexing, semantic search, status inspection, and index management."""
 
-from typing import Annotated
+import logging
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
+from backend.app.core.config import settings
 from backend.app.ingestion.models import (
     EmptyRepoError,
     IngestionError,
@@ -12,6 +14,13 @@ from backend.app.ingestion.models import (
     RepoLimitExceededError,
     RepoNotFoundError,
 )
+from backend.app.intelligence.dependencies import (
+    get_llm_provider,
+    get_profile_cache,
+)
+from backend.app.intelligence.repository_understanding import RepositoryUnderstandingAgent
+from backend.app.llm.base import BaseLLMProvider
+from backend.app.llm.gemini import GeminiLLMProvider
 from backend.app.rag.dependencies import get_indexing_service, get_retrieval_service
 from backend.app.rag.exceptions import (
     EmptyQueryError,
@@ -31,7 +40,44 @@ from backend.app.rag.models import (
 from backend.app.rag.services.indexing_service import IndexingService
 from backend.app.rag.services.retrieval_service import RetrievalService
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/rag", tags=["rag"])
+
+
+def _extract_profile_artifacts_from_chunks(
+    chunks: list[Any],
+) -> tuple[list[str], str | None, dict[str, str]]:
+    """Extract sorted file_paths, README text, and manifest contents from CodeChunks."""
+    file_paths: list[str] = []
+    seen_paths: set[str] = set()
+    readme_parts: list[str] = []
+    manifests: dict[str, str] = {}
+    manifest_names = {
+        "pyproject.toml",
+        "requirements.txt",
+        "package.json",
+        "go.mod",
+        "cargo.toml",
+    }
+
+    for chunk in chunks:
+        fp = getattr(chunk, "file_path", "")
+        content = getattr(chunk, "content", "")
+        if not fp:
+            continue
+        if fp not in seen_paths:
+            seen_paths.add(fp)
+            file_paths.append(fp)
+
+        base = fp.rsplit("/", 1)[-1].lower()
+        if base.startswith("readme"):
+            readme_parts.append(content)
+        elif base in manifest_names:
+            existing = manifests.get(fp, "")
+            manifests[fp] = f"{existing}\n{content}".strip() if existing else content
+
+    readme_text = "\n\n".join(readme_parts).strip() if readme_parts else None
+    return sorted(file_paths), readme_text, manifests
 
 
 @router.post(
@@ -47,13 +93,56 @@ router = APIRouter(prefix="/rag", tags=["rag"])
 async def index_repository(
     request: IndexRequest,
     indexing_service: Annotated[IndexingService, Depends(get_indexing_service)],
+    llm_provider: Annotated[BaseLLMProvider, Depends(get_llm_provider)],
 ) -> IndexResponse:
     """Trigger the complete ingestion and vector indexing pipeline for a repository."""
     try:
-        index_response, _ = await indexing_service.index_repository(
-            repo_url=request.repo_url,
-            force_reindex=request.force_reindex,
+        index_response, ingest_resp, chunks = (
+            await indexing_service.index_repository_with_chunks(
+                repo_url=request.repo_url,
+                force_reindex=request.force_reindex,
+            )
         )
+
+        # Automatically synthesize and version-bind RepositoryKnowledgeProfile when LLM is enabled
+        mode = settings.interview_engine_mode.strip().lower()
+        llm_active = mode != "mock" and (
+            not isinstance(llm_provider, GeminiLLMProvider)
+            or bool(llm_provider.api_key and llm_provider.api_key.strip())
+        )
+        if llm_active:
+            try:
+                profile_cache = get_profile_cache()
+                agent = RepositoryUnderstandingAgent(
+                    llm_provider=llm_provider,
+                    cache=profile_cache,
+                )
+                file_paths, readme_content, manifests = _extract_profile_artifacts_from_chunks(
+                    chunks
+                )
+                profile = await agent.analyze_repository(
+                    repo_id=index_response.repo_id,
+                    metadata=ingest_resp.repository,
+                    file_paths=file_paths,
+                    readme_content=readme_content,
+                    manifest_contents=manifests,
+                    code_chunks=chunks,
+                    commit_sha=ingest_resp.repository.commit_sha,
+                    force_refresh=request.force_reindex,
+                )
+                profile_cache.bind_version(
+                    repo_id=index_response.repo_id,
+                    content_hash=profile.content_hash,
+                    index_fingerprint=index_response.index_fingerprint,
+                    commit_sha=ingest_resp.repository.commit_sha,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Automatic repository understanding skipped for '%s': %s",
+                    index_response.repo_id,
+                    type(exc).__name__,
+                )
+
         return index_response
     except InvalidRepoUrlError as exc:
         raise HTTPException(
