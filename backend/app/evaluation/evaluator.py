@@ -370,11 +370,118 @@ _MOTIVATION_CLAIM_RE = re.compile(
     re.IGNORECASE,
 )
 _BENCHMARK_CLAIM_RE = re.compile(
-    r"\b(?:\d+(?:\.\d+)?\s*(?:ms|sec|seconds|rps|qps|k|m|%|percent|x)\b|"
+    r"\b(?:\d[\d,]*(?:\.\d+)?\s*(?:ms|milliseconds?|sec|seconds?|rps|qps|tps|k|m|%|percent|x)\b|"
+    r"\d[\d,]*(?:\.\d+)?\s*(?:webhooks?|requests?|events?|jobs?|messages?|tasks?|ops?|queries?)"
+    r"\s*/\s*(?:s|sec|second|min|minute)\b|"
+    r"\d+(?:\.\d+)?%\s*(?:sla|uptime|availability|accuracy|faster|slower|reduction|improvement|savings?)\b|"
+    r"\d[\d,]*\s+concurrent\s+(?:users?|requests?|connections?|workers?|tasks?|jobs?)\b|"
+    r"(?:p50|p95|p99)\s*(?:latency)?\s*(?:under|below|of|<|<=)?\s*\d+|"
     r"(?:one|two|three|five|ten|hundred)\s+(?:thousand|million|billion)\b|"
-    r"millions of|thousands of requests|sub-millisecond|zero downtime)\b",
+    r"millions of|thousands of requests|sub-millisecond|zero downtime|five nines)\b",
     re.IGNORECASE,
 )
+_PERF_SLA_METRIC_RE = re.compile(
+    r"(?:\b\d[\d,]*(?:\.\d+)?\s*(?:webhooks?|requests?|events?|jobs?|messages?|tasks?|ops?|queries?)"
+    r"\s*/\s*(?:s|sec|second|min|minute)\b|"
+    r"\b\d[\d,]*(?:\.\d+)?\s*(?:rps|qps|tps)\b|"
+    r"\b\d+(?:\.\d+)?%\s*(?:sla|uptime|availability|accuracy|faster|slower|reduction|improvement|savings?)\b|"
+    r"\b\d+(?:\.\d+)?x\s*(?:faster|slower|throughput|speedup|improvement)\b|"
+    r"\b\d[\d,]*\s+concurrent\s+(?:users?|requests?|connections?|workers?|tasks?|jobs?)\b|"
+    r"\b(?:p50|p95|p99)\s*(?:latency)?\s*(?:under|below|of|<|<=)?\s*\d+|"
+    r"\b(?:sub-millisecond|zero downtime|five nines)\b|"
+    r"\b(?:throughput|latency|uptime|sla|availability|cost savings?|accuracy)\b[^.;]{0,40}\b\d)",
+    re.IGNORECASE,
+)
+_CONFIG_CONST_CONTEXT_RE = re.compile(
+    r"\b(?:timeout|abortsignal\.timeout|retries?|max_retries|retry_count|batch_size|"
+    r"top_k|port|ttl|delay|backoff|interval|limit|max_tokens|max_turns|pool_size|"
+    r"window|threshold|version|http\s*\d{3}|sha-?256|hmac-?sha-?256)\b",
+    re.IGNORECASE,
+)
+_METRIC_NUMBER_RE = re.compile(r"\b\d[\d,]*(?:\.\d+)?%?")
+
+
+def has_unverified_performance_metric(text: str) -> bool:
+    """Return True if text asserts measured performance, throughput, latency, SLA, or capacity.
+
+    Configuration constants (timeouts, retry counts, batch sizes, HTTP status codes, SHA-256)
+    are NOT flagged when no throughput/latency/SLA/capacity claim is present.
+    """
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+    if _PERF_SLA_METRIC_RE.search(cleaned):
+        return True
+    if _CONFIG_CONST_CONTEXT_RE.search(cleaned):
+        return False
+    return bool(_BENCHMARK_CLAIM_RE.search(cleaned))
+
+
+def is_metric_literally_in_chunks(
+    claim_text: str,
+    context_chunks: Sequence["ContextChunkRef"],
+    *,
+    require_doc_or_benchmark_for_perf: bool = True,
+) -> bool:
+    """Return True only when a claimed metric literal actually appears in supporting evidence.
+
+    For throughput/SLA/availability claims, an executable code snippet without the literal
+    benchmark figure (or without a benchmark/documentation artifact) cannot verify the claim.
+    """
+    numbers = [
+        m.group(0).strip()
+        for m in _METRIC_NUMBER_RE.finditer(claim_text or "")
+        if len(re.sub(r"\D", "", m.group(0))) >= 2 or "%" in m.group(0)
+    ]
+    if not numbers:
+        return False
+    is_perf_sla = bool(_PERF_SLA_METRIC_RE.search(claim_text or ""))
+    for chunk in context_chunks:
+        fp_low = (chunk.file_path or "").replace("\\", "/").lower()
+        content_low = (chunk.content or "").lower()
+        if require_doc_or_benchmark_for_perf and is_perf_sla:
+            is_bench_or_doc = is_doc_file(fp_low) or any(
+                k in fp_low for k in ("bench", "perf", "loadtest", "sla", "metric", "report")
+            )
+            if not is_bench_or_doc:
+                continue
+        if all(num.lower() in content_low for num in numbers):
+            return True
+    return False
+
+
+def split_performance_metric_clauses(sentence: str) -> list[str]:
+    """Split compound sentences combining an implementation claim with a performance/SLA claim."""
+    cleaned = (sentence or "").strip()
+    if not cleaned or not has_unverified_performance_metric(cleaned):
+        return [cleaned] if cleaned else []
+
+    # Try splitting on ' and ' / ', and ' / ', with ' when one side is a metric claim
+    parts = re.split(r"(?:,\s+and\s+|\s+and\s+|,\s+with\s+)", cleaned, flags=re.IGNORECASE)
+    if len(parts) < 2:
+        return [cleaned]
+
+    grouped: list[str] = []
+    for raw_part in parts:
+        part = raw_part.strip(" ,;")
+        if not part:
+            continue
+        part_is_metric = has_unverified_performance_metric(part)
+        if not grouped:
+            grouped.append(part)
+            continue
+        prev_is_metric = has_unverified_performance_metric(grouped[-1])
+        # Keep adjacent non-metric fragments together; split only at metric/non-metric boundary
+        if prev_is_metric == part_is_metric:
+            grouped[-1] = f"{grouped[-1]} and {part}"
+        else:
+            grouped.append(part)
+
+    if len(grouped) >= 2 and all(len(g.split()) >= 2 for g in grouped):
+        return grouped
+    return [cleaned]
+
+
 _UNVERIFIED_INFRA_CLAIM_RE = re.compile(
     r"\b(?:trained our own (?:language )?model|multi-?region|multiple (?:cloud )?regions|"
     r"five cloud regions|global kubernetes|across \d+ regions)\b",
@@ -483,10 +590,140 @@ _BEHAVIORAL_VERB_RE = re.compile(
     re.IGNORECASE,
 )
 _FILLER_LEADIN_RE = re.compile(
-    r"^(?:for this one(?: also)?|well|basically|actually|so|okay|sure|honestly|"
-    r"in addition|to add to that|also|as for this)\s*[,:-]?$",
+    r"^(?:for this one(?: also)?|well|basically|actually|so|okay|ok|sure|honestly|"
+    r"in addition|to add to that|also|as for this|let me explain|give me a second|"
+    r"one second|hold on|thank you|thanks|coming to (?:your|the) question|"
+    r"as i mentioned(?: earlier)?|as mentioned earlier|i think|in my opinion|"
+    r"to be honest|so yeah|yeah|right|alright|moving on|next question)\s*[,.:!-]*$",
     re.IGNORECASE,
 )
+_CONVERSATIONAL_PREFIX_RE = re.compile(
+    r"^(?:let me explain|as i mentioned(?: earlier)?|as mentioned earlier|"
+    r"give me a second|for this one(?: also)?|coming to (?:your|the) question|"
+    r"in my opinion|to be honest|basically|honestly|well|okay|ok|sure|thank you)\s*[,:-]+\s*",
+    re.IGNORECASE,
+)
+_CONCISE_TECH_TERMS = frozenset(
+    {
+        "sqlite",
+        "redis",
+        "postgres",
+        "postgresql",
+        "ollama",
+        "jwt",
+        "oauth",
+        "http",
+        "https",
+        "rest",
+        "grpc",
+        "graphql",
+        "async",
+        "retries",
+        "retry",
+        "cache",
+        "caches",
+        "caching",
+        "timeout",
+        "timeouts",
+        "worker",
+        "workers",
+        "queue",
+        "queues",
+        "webhook",
+        "webhooks",
+        "docker",
+        "fastapi",
+        "supabase",
+        "chromadb",
+        "chroma",
+        "onnx",
+        "langgraph",
+        "kafka",
+        "rabbitmq",
+        "lock",
+        "locks",
+        "hmac",
+        "sha256",
+        "tls",
+        "ssl",
+        "cors",
+        "csrf",
+        "sql",
+    }
+)
+
+
+def is_conversational_filler(text: str) -> bool:
+    """Return True if text is standalone conversational filler without technical substance."""
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    if not cleaned:
+        return True
+    if _FILLER_LEADIN_RE.match(cleaned):
+        return True
+    # Strip leading conversational opener and see if any technical substance remains
+    stripped = _CONVERSATIONAL_PREFIX_RE.sub("", cleaned).strip(" ,.:!-")
+    if not stripped:
+        return True
+    tokens = re.findall(r"[a-zA-Z0-9_./:-]+", stripped.lower())
+    if not tokens:
+        return True
+    has_tech = any(
+        t in _CONCISE_TECH_TERMS or "." in t or "/" in t or "_" in t or t in GENERAL_KNOWLEDGE_TERMS
+        for t in tokens
+    )
+    if has_tech:
+        return False
+    # Non-technical short social/meta phrases like "let me think about this"
+    filler_words = {
+        "for",
+        "this",
+        "one",
+        "also",
+        "let",
+        "me",
+        "explain",
+        "think",
+        "about",
+        "that",
+        "give",
+        "a",
+        "second",
+        "minute",
+        "moment",
+        "as",
+        "i",
+        "mentioned",
+        "earlier",
+        "coming",
+        "to",
+        "your",
+        "the",
+        "question",
+        "in",
+        "my",
+        "opinion",
+        "basically",
+        "actually",
+        "well",
+        "okay",
+        "ok",
+        "thank",
+        "you",
+        "thanks",
+        "yes",
+        "no",
+        "yeah",
+        "sure",
+        "um",
+        "uh",
+        "so",
+        "and",
+        "it",
+        "is",
+    }
+    return all(t in filler_words for t in tokens)
+
+
 _GENERIC_FILENAMES = frozenset(
     {
         "route",
@@ -697,11 +934,7 @@ def _strip_comments_and_docstrings(code: str) -> str:
     """Strip comments and docstrings so generic prose alone cannot prove runtime logic."""
     stripped = re.sub(r'"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'', " ", code)
     stripped = re.sub(r"/\*[\s\S]*?\*/", " ", stripped)
-    lines = [
-        ln
-        for ln in stripped.splitlines()
-        if not ln.lstrip().startswith(("#", "//"))
-    ]
+    lines = [ln for ln in stripped.splitlines() if not ln.lstrip().startswith(("#", "//"))]
     return "\n".join(lines)
 
 
@@ -933,10 +1166,16 @@ def _split_contrastive_clauses(sentence: str) -> list[str]:
     )
     valid = [p.strip() for p in parts if p and len(p.strip()) >= 8]
     if len(valid) <= 1:
-        return [sentence.strip()]
-    if all(len(_meaningful_tokens(p)) >= 2 or "`" in p for p in valid):
-        return valid
-    return [sentence.strip()]
+        base_clauses = [sentence.strip()]
+    elif all(len(_meaningful_tokens(p)) >= 2 or "`" in p for p in valid):
+        base_clauses = valid
+    else:
+        base_clauses = [sentence.strip()]
+
+    result: list[str] = []
+    for cl in base_clauses:
+        result.extend(split_performance_metric_clauses(cl))
+    return result
 
 
 def _infer_environment(text_lower: str) -> str | None:
@@ -1059,7 +1298,7 @@ def extract_deterministic_claims(candidate_answer: str) -> list[ExtractedClaim]:
 
     for sentence in raw_sentences:
         sent_clean = sentence.strip()
-        if len(sent_clean) < 10 or _FILLER_LEADIN_RE.match(sent_clean):
+        if not sent_clean or is_conversational_filler(sent_clean):
             continue
 
         sub_clauses = _split_contrastive_clauses(sent_clean)
@@ -1071,14 +1310,17 @@ def extract_deterministic_claims(candidate_answer: str) -> list[ExtractedClaim]:
 
         for c_idx, clause in enumerate(sub_clauses):
             s = clause.strip()
-            if len(s) < 8 or _FILLER_LEADIN_RE.match(s):
+            if not s or is_conversational_filler(s):
                 continue
 
             meaningful_cnt = len(_meaningful_tokens(s))
+            tokens_low = re.findall(r"[a-zA-Z0-9_]+", s.lower())
             has_tech_marker = bool(
                 re.search(r"(?:`[^`]+`|\.\w{1,4}\b|\(\)|HTTP\s*\d+|SQLite|WAL)", s, re.IGNORECASE)
-            )
+            ) or any(t in _CONCISE_TECH_TERMS for t in tokens_low)
             if meaningful_cnt < 2 and not has_tech_marker:
+                continue
+            if len(s) < 6 and not has_tech_marker:
                 continue
 
             lower = s.lower()
@@ -1118,7 +1360,7 @@ def extract_deterministic_claims(candidate_answer: str) -> list[ExtractedClaim]:
                 cat = ClaimCategory.HYPOTHETICAL
             elif polarity == "negated":
                 cat = ClaimCategory.NEGATION
-            elif _BENCHMARK_CLAIM_RE.search(lower):
+            elif _BENCHMARK_CLAIM_RE.search(lower) or has_unverified_performance_metric(lower):
                 cat = ClaimCategory.BENCHMARK
             elif _MOTIVATION_CLAIM_RE.search(lower):
                 cat = ClaimCategory.MOTIVATION
@@ -1317,10 +1559,7 @@ class FactCheckingEvaluator(BaseEvaluator):
             for v in verifications
         )
         grounded_in_evidence = bool(
-            not all_uncertain
-            and normalized_chunks
-            and has_impl_support
-            and len(discrepancies) == 0
+            not all_uncertain and normalized_chunks and has_impl_support and len(discrepancies) == 0
         )
 
         confidence_status, review_reasons = self._assess_evaluation_confidence(
@@ -1464,7 +1703,7 @@ class FactCheckingEvaluator(BaseEvaluator):
                     None,
                     False,
                 )
-            if _BENCHMARK_CLAIM_RE.search(claim_lower) and claim.polarity != "conditional":
+            if has_unverified_performance_metric(claim_lower) and claim.polarity != "conditional":
                 return (
                     ClaimVerification(
                         claim_id=claim.claim_id,
@@ -1574,6 +1813,29 @@ class FactCheckingEvaluator(BaseEvaluator):
                         contradiction_detail=exp,
                     )
                     return verif, disc, False
+
+        # Step 1.5: Quantitative performance/SLA/throughput/latency assertions require literal
+        # benchmark/doc evidence — executable implementation snippets alone cannot prove them.
+        if (
+            claim.polarity != "conditional"
+            and has_unverified_performance_metric(claim_lower)
+            and not is_metric_literally_in_chunks(claim.statement, context_chunks)
+        ):
+            return (
+                ClaimVerification(
+                    claim_id=claim.claim_id,
+                    verdict=ClaimVerdict.UNVERIFIED_INSUFFICIENT_EVIDENCE,
+                    evidence_basis=EvidenceBasis.UNSUPPORTED,
+                    reasoning=(
+                        f"Quantitative performance or SLA claim ('{claim.statement}') cannot be "
+                        "verified from implementation logic alone without benchmark or "
+                        "measurement evidence."
+                    ),
+                    citations=[],
+                ),
+                None,
+                coexisting_deferred,
+            )
 
         # Step 2: Evaluate corroborating chunks by epistemic strength & specificity
         claim_tokens = _meaningful_tokens(claim.statement)
@@ -1781,9 +2043,8 @@ class FactCheckingEvaluator(BaseEvaluator):
             )
 
         # Step 3: Check unsupported quantitative/infra claims before general knowledge
-        if (
-            _BENCHMARK_CLAIM_RE.search(claim_lower)
-            or _UNVERIFIED_INFRA_CLAIM_RE.search(claim_lower)
+        if _BENCHMARK_CLAIM_RE.search(claim_lower) or _UNVERIFIED_INFRA_CLAIM_RE.search(
+            claim_lower
         ):
             return (
                 ClaimVerification(
@@ -2050,6 +2311,9 @@ class FactCheckingEvaluator(BaseEvaluator):
                 "race condition",
                 "deadlock",
                 "override",
+                "missing model",
+                "not running",
+                "offline",
             )
         )
 
@@ -2101,9 +2365,7 @@ class FactCheckingEvaluator(BaseEvaluator):
                 "Response guessed about a different module instead of the asked target component."
             )
             acc_strengths = []
-            acc_gaps = [
-                "Focus directly on the specific file or symbol asked in the question."
-            ]
+            acc_gaps = ["Focus directly on the specific file or symbol asked in the question."]
         elif impl_supported and not (
             is_purpose_question
             and not is_arch_question
@@ -2555,9 +2817,7 @@ class FactCheckingEvaluator(BaseEvaluator):
             )
 
         if has_partial_uncertainty and not acc_gaps:
-            acc_gaps = [
-                "Clarify the explicitly uncertain detail alongside the verified claim."
-            ]
+            acc_gaps = ["Clarify the explicitly uncertain detail alongside the verified claim."]
 
         return EvaluationDimensions(
             technical_accuracy=DimensionScore(
@@ -2742,9 +3002,7 @@ class FactCheckingEvaluator(BaseEvaluator):
         if coexisting_role_deferred:
             reasons.append(SemanticReviewReason.COEXISTING_TECH_NEEDS_SEMANTIC_CHECK)
             reasons.append(SemanticReviewReason.AMBIGUOUS_CLAIM_SCOPE)
-        if any(
-            c.polarity == "negated" or c.is_retracted for c in active_claims
-        ) or (
+        if any(c.polarity == "negated" or c.is_retracted for c in active_claims) or (
             len(active_claims) > 1 and any(c.polarity == "uncertain" for c in active_claims)
         ):
             reasons.append(SemanticReviewReason.NEGATION_OR_CONTRAST_AMBIGUITY)

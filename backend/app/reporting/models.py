@@ -238,6 +238,18 @@ class ClaimReviewItem(BaseModel):
     resolution_note: str | None = Field(
         default=None, description="Context explaining resolution or retraction"
     )
+    historical_evidence_basis: str | None = Field(
+        default=None,
+        description=(
+            "Original upstream EvidenceBasis preserved when report-level assessment differs"
+        ),
+    )
+    report_assessment_note: str | None = Field(
+        default=None,
+        description=(
+            "Explanation when report-level evidence assessment overrides upstream display label"
+        ),
+    )
 
 
 class StageCoverageSummary(BaseModel):

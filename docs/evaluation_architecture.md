@@ -79,3 +79,15 @@ During the 42-case ONNX (`all-MiniLM-L6-v2`) live benchmark (`gemini-2.5-flash`,
 - **`H03` & `H34` (`mid` → `strong` upgrades):** Gemini rewarded accurate low-overlap README/purpose paraphrases (`9.07` and `10.0`) without inventing code grounding, whereas benchmark labels expected `mid` due to missing code mechanisms. Classified as **rubric specificity / benchmark expectation ambiguity**, not threshold tuning.
 - **`H42` (hedged wrong module):** Candidate guessed `"I think analytics/aggregator.py maybe handles SQL permissions"`, which Gemini refuted against `analytics/auth.py` and `analytics/aggregator.py` (`contradicted`, `0.0`). Eliminated deterministic false-positive grounding while highlighting sensitivity between **literal factual refutation** and **uncertain hedging labels**.
 - **`H24` (`7.0` concise implementation):** Narrowly missed `7.5` `strong` deterministically with `HIGH_CONFIDENCE`, skipping selective routing (`threshold sensitivity`). Preserved without case-specific threshold rules.
+
+---
+
+## 7. Phase 8E.1 Remaining Limitations (Pre-Public Release Review)
+
+The following deterministic scoring and coaching limitations are intentionally documented without changing frozen V1 scoring weights and remain outstanding evaluation improvements to review before public release:
+
+- **Correct-but-unrelated answer (`7.2/10`, `correct=True`):** Under the frozen deterministic evaluator, a factually accurate statement about a different component present in retrieved context still earns factual credit (`tests/test_phase8e1_coaching_accuracy.py::test_seven_case_relevance_diagnostic_matrix`).
+- **Wrong-module answer (`6.5/10`, `correct=True`):** Referencing a real symbol from the wrong module receives partial factual credit rather than a strict off-target rejection.
+- **Partially relevant (`8.6/10`) vs. fully relevant (`8.4/10`):** Mentioning an explicit caveat (e.g., `"didn't check timeouts"`) alongside a verified claim currently scores slightly higher than a concise fully relevant answer due to frozen deterministic rubric heuristics.
+- **Limited deterministic illustrative answer availability:** The Phase 8E.1 strict quality gate refuses to echo candidate answers, generic evaluator praise, planning instructions, or unverified metrics; therefore, non-purpose turns without verified non-instructional blueprint/discrepancy facts intentionally withhold `illustrative_example_answer` and show the structured outline with an honest `Grounding Note`.
+- **Future optional Gemini coaching refinement:** A single bounded, non-authoritative post-interview coaching refinement call (strictly prohibited from modifying official scores, claim verdicts, evidence classifications, or checkpoints) remains an optional future enhancement if full conversational sample answers are desired.

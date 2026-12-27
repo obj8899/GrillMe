@@ -10,6 +10,12 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from typing import Any, Literal
 
+from backend.app.evaluation.evaluator import (
+    has_unverified_performance_metric,
+    is_conversational_filler,
+    is_metric_literally_in_chunks,
+    split_performance_metric_clauses,
+)
 from backend.app.evaluation.models import (
     ClaimVerdict,
     DiscrepancySeverity,
@@ -17,8 +23,12 @@ from backend.app.evaluation.models import (
     EvidenceCitation,
 )
 from backend.app.intelligence.blueprint import HYBRID_STAGE_ORDER, InterviewStage
-from backend.app.interview.engine.models import infer_question_dimension_policy
+from backend.app.interview.engine.models import ContextChunkRef, infer_question_dimension_policy
 from backend.app.interview.state import now_iso
+from backend.app.rag.evidence_selection import (
+    extract_mentioned_file_paths,
+    is_import_only_chunk,
+)
 from backend.app.reporting.models import (
     ClaimReviewItem,
     ComprehensiveReport,
@@ -76,6 +86,152 @@ _IRRELEVANT_EDGE_PATTERNS = (
 _IRRELEVANT_ARCH_PATTERNS = ("architectural trade-offs more explicitly",)
 
 _DOC_PATH_SUFFIXES = (".md", ".rst", ".txt", "readme", "docs/")
+_INSTRUCTION_PREFIX_RE = re.compile(
+    r"^(?:describe|explain|discuss|articulate|identify|trace|walk(?:\s+through)?|compare|"
+    r"outline|verify|state|focus(?:\s+on)?|clarify|contrast|probe|demonstrate|connect|"
+    r"assess|investigate|explore|evaluate|review|analyze|examine|inspect|check|"
+    r"understand|learn|study|ensure|make\s+sure|cover|address|detail|show|provide|"
+    r"list|summarize|prepare)\b",
+    re.IGNORECASE,
+)
+_EVALUATOR_STRENGTH_PREFIX_RE = re.compile(
+    r"^(?:considered|explained|demonstrated|addressed|referenced|grounded|articulated|"
+    r"provided|identified|matched|verified|factual|logical|solid|sound|clear|clearly|"
+    r"effective|accurately|strong|good|thorough|comprehensive|well[\s-])\b",
+    re.IGNORECASE,
+)
+_BEHAVIORAL_CLAIM_RE = re.compile(
+    r"\b(?:handles?|manages?|displays?|retrieves?|stores?|writes?|reads?|persists?|"
+    r"validates?|processes?|evaluates?|filters?|computes?|executes?|orchestrates?|"
+    r"interacts?|renders?|exposes?|returns?|enforces?|separates?|routes?|ranks?)\b",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_instruction_prompt(text: str) -> bool:
+    """Return True if text is phrased as an interviewer objective rather than an answer."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return True
+    return bool(_INSTRUCTION_PREFIX_RE.match(cleaned))
+
+
+def _looks_like_evaluator_commentary(text: str) -> bool:
+    """Return True if text reads like rubric/evaluator praise rather than a technical answer."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return True
+    return bool(_EVALUATOR_STRENGTH_PREFIX_RE.match(cleaned))
+
+
+def _token_overlap_ratio(a: str, b: str) -> float:
+    """Compute fraction of tokens in ``a`` that appear in ``b``."""
+    toks_a = set(re.findall(r"[a-z0-9_]{3,}", (a or "").lower()))
+    toks_b = set(re.findall(r"[a-z0-9_]{3,}", (b or "").lower()))
+    if not toks_a:
+        return 0.0
+    return len(toks_a & toks_b) / len(toks_a)
+
+
+def _passes_illustrative_answer_gate(
+    candidate_statements: list[str],
+    *,
+    raw_answer: str,
+    is_purpose_question: bool,
+    has_substantive_evidence: bool,
+    has_blueprint_purpose: bool,
+    has_discrepancy: bool,
+) -> bool:
+    """Strict gate ensuring illustrative example answers are genuine, grounded, and useful."""
+    if not candidate_statements:
+        return False
+    if not (
+        has_substantive_evidence
+        or has_discrepancy
+        or (is_purpose_question and has_blueprint_purpose)
+    ):
+        return False
+    joined = " ".join(s.strip() for s in candidate_statements if s and s.strip())
+    if len(joined.split()) < 8:
+        return False
+    for st in candidate_statements:
+        if _looks_like_instruction_prompt(st) or _looks_like_evaluator_commentary(st):
+            return False
+        if has_unverified_performance_metric(st):
+            return False
+    # Reject echoing the candidate's own answer back (including typos or partial explanations)
+    if raw_answer and _token_overlap_ratio(joined, raw_answer) > 0.65:
+        return False
+    return True
+
+
+def _citations_are_all_import_only(
+    citations: list[Any],
+    turn_chunks: list[dict[str, Any]] | None = None,
+) -> bool:
+    """Return True when non-empty citations resolve exclusively to import-only stubs."""
+    if not citations:
+        return False
+    chunk_lookup: dict[tuple[str, Any, Any], dict[str, Any]] = {}
+    for ch in turn_chunks or []:
+        if isinstance(ch, dict):
+            fp = str(ch.get("file_path") or "").replace("\\", "/").lstrip("./").lower()
+            chunk_lookup[(fp, ch.get("start_line"), ch.get("end_line"))] = ch
+
+    checked = 0
+    for cit in citations:
+        c_dict = (
+            cit
+            if isinstance(cit, dict)
+            else (cit.model_dump() if hasattr(cit, "model_dump") else {})
+        )
+        fp = str(c_dict.get("file_path") or "").strip()
+        if not fp or fp == "unknown":
+            continue
+        sym = c_dict.get("symbol_name")
+        snippet = str(c_dict.get("snippet") or "").strip()
+        if not snippet:
+            key = (
+                fp.replace("\\", "/").lstrip("./").lower(),
+                c_dict.get("start_line"),
+                c_dict.get("end_line"),
+            )
+            matched_ch = chunk_lookup.get(key)
+            if matched_ch:
+                snippet = str(matched_ch.get("content") or "").strip()
+                if not sym:
+                    sym = matched_ch.get("symbol_name")
+        if not snippet:
+            # Cannot verify import-only without snippet content
+            return False
+        checked += 1
+        if not is_import_only_chunk(snippet, symbol_name=sym, file_path=fp):
+            return False
+    return checked > 0
+
+
+def _citations_to_chunk_refs(citations: list[Any]) -> list[ContextChunkRef]:
+    """Convert raw citation dicts/models to ContextChunkRef objects for literal metric checks."""
+    refs: list[ContextChunkRef] = []
+    for cit in citations:
+        c_dict = (
+            cit
+            if isinstance(cit, dict)
+            else (cit.model_dump() if hasattr(cit, "model_dump") else {})
+        )
+        fp = str(c_dict.get("file_path") or "").strip()
+        if not fp or fp == "unknown":
+            continue
+        refs.append(
+            ContextChunkRef(
+                file_path=fp,
+                start_line=c_dict.get("start_line"),
+                end_line=c_dict.get("end_line"),
+                symbol_name=c_dict.get("symbol_name"),
+                content=str(c_dict.get("snippet") or ""),
+            )
+        )
+    return refs
 
 
 def _clean_prose(text: str) -> str:
@@ -244,7 +400,7 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
         fu_seq = 0
 
         for idx, turn in enumerate(turns):
-            turn_idx = int(turn.get("turn_index", idx))
+            turn_idx = idx
             topic = _clean_prose(str(turn.get("topic") or "General")) or "General"
             raw_q = str(turn.get("question") or "").strip()
             question = _clean_prose(raw_q) or f"Question for turn #{turn_idx + 1}"
@@ -274,6 +430,7 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
                 [str(w) for w in eval_data.get("weaknesses", []) if w],
                 applicable_dims=applicable_dims,
                 question=question,
+                raw_answer=raw_answer,
             )
             turn_scopes.append((applicable_dims, filtered_weaknesses))
 
@@ -299,6 +456,7 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
             turn_coaching = self._build_turn_coaching_details(
                 turn=turn,
                 turn_number=turn_idx + 1,
+                question_id=q_id,
                 topic=topic,
                 question=question,
                 raw_answer=raw_answer,
@@ -376,9 +534,11 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
             memory=memory,
             primary_count=primary_count,
             follow_up_count=follow_up_count,
+            resolved_concepts=resolved_concepts,
+            resolved_turns_map=resolved_turns_map,
         )
 
-        # 8. Targeted Retry Practice Questions (discrepancies, gaps, or extension drills)
+        # 8. Targeted Retry Practice Questions (unresolved discrepancies, gaps, or extensions)
         retry_questions = self._generate_retry_questions(
             repo_id=repo_id,
             weak_topics=weak_topics,
@@ -404,6 +564,8 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
             weak_topics=weak_topics,
             coverage_analysis=coverage_analysis,
             blueprint=blueprint,
+            turn_scorecards=turn_scorecards,
+            concept_strengths=concept_strengths,
         )
 
         executive_assessment = self._build_executive_assessment(
@@ -569,10 +731,18 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
                 if not same_subject:
                     continue
                 later_score = self._extract_turn_score(later_ev)
+                later_verifs = later_ev.get("verifications") or []
+                has_supported_verif = any(
+                    isinstance(v, dict) and str(v.get("verdict") or "").lower() == "supported"
+                    for v in later_verifs
+                )
+                later_ans_len = len(str(later.get("candidate_answer") or "").strip())
+                substantive_clarification = has_supported_verif or later_ans_len >= 35
                 if (
                     not later_disc
                     and bool(later_ev.get("correctness", False))
                     and later_score >= 7.0
+                    and substantive_clarification
                 ):
                     resolved_turns_map[idx] = later_idx + 1
                     if src_cid:
@@ -587,9 +757,7 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
         rubric = eval_data.get("rubric") or turn.get("rubric")
         dims_dict = eval_data.get("dimensions")
         inferred_stage = (
-            str(rubric.get("stage"))
-            if isinstance(rubric, dict) and rubric.get("stage")
-            else None
+            str(rubric.get("stage")) if isinstance(rubric, dict) and rubric.get("stage") else None
         )
         topic_lower = str(turn.get("topic") or "").strip().lower()
         if not inferred_stage and topic_lower in (
@@ -643,9 +811,17 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
         raw_weaknesses: list[str],
         applicable_dims: list[str],
         question: str,
+        raw_answer: str = "",
     ) -> list[str]:
-        """Remove generic pre-8B boilerplate gaps targeting dimensions outside question scope."""
+        """Remove generic boilerplate gaps outside question scope or already addressed in answer."""
         q_lower = question.lower()
+        ans_lower = (raw_answer or "").lower()
+        addressed_degradation = any(
+            kw in ans_lower
+            for kw in ("degrad", "unavailable", "unreachable", "health check", "fallback", "error")
+        )
+        addressed_timeouts = "timeout" in ans_lower
+        addressed_invalid = "invalid" in ans_lower
         filtered: list[str] = []
         for raw_w in raw_weaknesses:
             w = _clean_prose(raw_w)
@@ -657,6 +833,23 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
             if "edge_case_awareness" not in applicable_dims and any(
                 p in w_lower for p in _IRRELEVANT_EDGE_PATTERNS
             ):
+                continue
+            if (
+                "edge_case_awareness" in applicable_dims
+                and addressed_degradation
+                and any(p in w_lower for p in _IRRELEVANT_EDGE_PATTERNS)
+            ):
+                missing_parts: list[str] = []
+                if not addressed_timeouts:
+                    missing_parts.append("request timeouts")
+                if not addressed_invalid:
+                    missing_parts.append("invalid-input validation")
+                if missing_parts:
+                    filtered.append(
+                        "Addressed service unavailability/degradation; could also specify "
+                        + " and ".join(missing_parts)
+                        + "."
+                    )
                 continue
             if (
                 "trade-off" not in q_lower
@@ -689,12 +882,23 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
         dim_strengths: dict[str, list[str]] = {key: [] for key, _ in CANONICAL_DIMENSIONS}
         dim_gaps: dict[str, list[str]] = {key: [] for key, _ in CANONICAL_DIMENSIONS}
 
-        for turn in turns:
+        for idx, turn in enumerate(turns):
             eval_data = turn.get("evaluation") or {}
             dims = eval_data.get("dimensions")
+            q_text = _clean_prose(str(turn.get("question") or "")) or f"Question #{idx + 1}"
+            raw_ans = str(turn.get("candidate_answer") or "")
+            applicable_dims = self._resolve_turn_applicable_dimensions(turn, q_text)
+
+            is_short_synthetic_stub = (
+                turn.get("rubric") is None
+                and eval_data.get("rubric") is None
+                and len(q_text.strip()) < 12
+            )
 
             if isinstance(dims, dict):
                 for key, _ in CANONICAL_DIMENSIONS:
+                    if not is_short_synthetic_stub and key not in applicable_dims:
+                        continue
                     d_data = dims.get(key)
                     if isinstance(d_data, dict):
                         if d_data.get("applicable") is False:
@@ -706,8 +910,14 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
                             cs = _clean_prose(str(s))
                             if cs and cs not in dim_strengths[key]:
                                 dim_strengths[key].append(cs)
-                        for g in d_data.get("gaps", []):
-                            cg = _clean_prose(str(g))
+                        raw_gaps = [str(g) for g in d_data.get("gaps", []) if g]
+                        filtered_gaps = self._filter_question_relevant_weaknesses(
+                            raw_gaps,
+                            applicable_dims=applicable_dims,
+                            question=q_text,
+                            raw_answer=raw_ans,
+                        )
+                        for cg in filtered_gaps:
                             if cg and cg not in dim_gaps[key]:
                                 dim_gaps[key].append(cg)
             else:
@@ -718,22 +928,26 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
                 legacy_ground = eval_data.get("codebase_grounding")
                 legacy_depth = eval_data.get("reasoning_and_depth")
 
-                dim_scores["technical_accuracy"].append(
-                    float(legacy_acc) / 2.0
-                    if isinstance(legacy_acc, (int, float))
-                    else scaled_score
-                )
-                dim_scores["implementation_depth"].append(
-                    float(legacy_ground) / 2.0
-                    if isinstance(legacy_ground, (int, float))
-                    else scaled_score
-                )
-                dim_scores["architectural_clarity"].append(
-                    float(legacy_depth) / 2.0
-                    if isinstance(legacy_depth, (int, float))
-                    else scaled_score
-                )
-                dim_scores["edge_case_awareness"].append(scaled_score)
+                if "technical_accuracy" in applicable_dims:
+                    dim_scores["technical_accuracy"].append(
+                        float(legacy_acc) / 2.0
+                        if isinstance(legacy_acc, (int, float))
+                        else scaled_score
+                    )
+                if "implementation_depth" in applicable_dims:
+                    dim_scores["implementation_depth"].append(
+                        float(legacy_ground) / 2.0
+                        if isinstance(legacy_ground, (int, float))
+                        else scaled_score
+                    )
+                if "architectural_clarity" in applicable_dims:
+                    dim_scores["architectural_clarity"].append(
+                        float(legacy_depth) / 2.0
+                        if isinstance(legacy_depth, (int, float))
+                        else scaled_score
+                    )
+                if "edge_case_awareness" in applicable_dims:
+                    dim_scores["edge_case_awareness"].append(scaled_score)
 
         summaries: list[DimensionSummary] = []
         for key, display_name in CANONICAL_DIMENSIONS:
@@ -858,6 +1072,7 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
         self,
         turn: dict[str, Any],
         turn_number: int,
+        question_id: str,
         topic: str,
         question: str,
         raw_answer: str,
@@ -882,37 +1097,64 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
         explained_correctly: list[str] = list(strengths)
         unsupported_claims: list[str] = []
         incorrect_statements: list[str] = []
-        evidence_refs: list[str] = []
+        substantive_refs: list[str] = []
+        import_only_refs: list[str] = []
         verified_snippets: list[tuple[str, str, str | None]] = []
 
+        turn_chunks = [c for c in (turn.get("context_chunks") or []) if isinstance(c, dict)]
         for v in verifications:
             if not isinstance(v, dict):
                 continue
             cid = str(v.get("claim_id") or "")
             cl_obj = claims_by_id.get(cid, {})
             stmt = _clean_prose(str(cl_obj.get("statement") or cl_obj.get("quote") or ""))
+            if stmt and is_conversational_filler(stmt):
+                continue
             category = str(cl_obj.get("category") or "implementation").lower()
             verdict = str(v.get("verdict") or "unverified_insufficient_evidence").lower()
             basis = str(v.get("evidence_basis") or "").lower()
+            raw_v_cits = v.get("citations") or []
 
-            for cit in v.get("citations") or []:
+            for cit in raw_v_cits:
                 cit_d = (
                     cit
                     if isinstance(cit, dict)
                     else (cit.model_dump() if hasattr(cit, "model_dump") else {})
                 )
                 ref_str = _format_citation_ref(cit_d)
-                if ref_str and ref_str not in evidence_refs:
-                    evidence_refs.append(ref_str)
                 f_path = str(cit_d.get("file_path") or "").strip()
                 snippet = str(cit_d.get("snippet") or "").strip()
                 sym = str(cit_d.get("symbol_name") or "").strip() or None
-                if f_path and f_path != "unknown":
+                imp_only = bool(
+                    f_path
+                    and snippet
+                    and is_import_only_chunk(snippet, symbol_name=sym, file_path=f_path)
+                )
+                if ref_str:
+                    if imp_only:
+                        if ref_str not in import_only_refs:
+                            import_only_refs.append(ref_str)
+                    elif ref_str not in substantive_refs:
+                        substantive_refs.append(ref_str)
+                if f_path and f_path != "unknown" and not imp_only:
                     verified_snippets.append((f_path, snippet, sym))
 
+            all_imp_only = _citations_are_all_import_only(raw_v_cits, turn_chunks)
+            cit_chunk_refs = _citations_to_chunk_refs(raw_v_cits)
+
             if verdict == ClaimVerdict.SUPPORTED.value and stmt:
-                if not any(stmt[:40].lower() in s.lower() for s in explained_correctly):
-                    explained_correctly.append(stmt)
+                sub_parts = split_performance_metric_clauses(stmt)
+                for sub_stmt in sub_parts:
+                    if has_unverified_performance_metric(sub_stmt) and not (
+                        is_metric_literally_in_chunks(sub_stmt, cit_chunk_refs)
+                    ):
+                        unsupported_claims.append(sub_stmt)
+                        continue
+                    if all_imp_only and _BEHAVIORAL_CLAIM_RE.search(sub_stmt):
+                        unsupported_claims.append(sub_stmt)
+                        continue
+                    if not any(sub_stmt[:40].lower() in s.lower() for s in explained_correctly):
+                        explained_correctly.append(sub_stmt)
             elif verdict == ClaimVerdict.UNVERIFIED_INSUFFICIENT_EVIDENCE.value:
                 if category not in ("uncertainty", "motivation") and basis != "candidate_reported":
                     if stmt:
@@ -933,35 +1175,67 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
                     else (cit.model_dump() if hasattr(cit, "model_dump") else {})
                 )
                 ref_str = _format_citation_ref(cit_d)
-                if ref_str and ref_str not in evidence_refs:
-                    evidence_refs.append(ref_str)
+                if ref_str and ref_str not in substantive_refs:
+                    substantive_refs.append(ref_str)
 
-        # Supplement evidence refs from verified turn context_chunks when needed
-        for chunk in turn.get("context_chunks") or []:
-            if len(evidence_refs) >= 4:
+        # Supplement evidence refs from verified turn context_chunks, prioritizing mentioned/target
+        # files and skipping import-only headers when substantive code exists.
+        mentioned_files = {
+            p.lower() for p in extract_mentioned_file_paths(f"{question}\n{raw_answer}")
+        }
+        target_files = (
+            {
+                str(m).replace("\\", "/").lstrip("./").lower()
+                for m in (matched_concept.get("relevant_modules") or [])
+                if m
+            }
+            if matched_concept
+            else set()
+        )
+        prioritized_chunks = sorted(
+            [c for c in (turn.get("context_chunks") or []) if isinstance(c, dict)],
+            key=lambda c: (
+                str(c.get("file_path") or "").replace("\\", "/").lstrip("./").lower()
+                in (mentioned_files | target_files),
+                not is_import_only_chunk(
+                    str(c.get("content") or ""),
+                    symbol_name=c.get("symbol_name"),
+                    file_path=str(c.get("file_path") or ""),
+                ),
+            ),
+            reverse=True,
+        )
+        for chunk in prioritized_chunks:
+            if len(substantive_refs) >= 4:
                 break
-            if isinstance(chunk, dict):
-                f_path = str(chunk.get("file_path") or "").strip()
-                if f_path and f_path != "unknown":
-                    cit_d = {
-                        "file_path": f_path,
-                        "start_line": chunk.get("start_line"),
-                        "end_line": chunk.get("end_line"),
-                        "symbol_name": chunk.get("symbol_name"),
-                    }
-                    ref_str = _format_citation_ref(cit_d)
-                    if ref_str and ref_str not in evidence_refs:
-                        evidence_refs.append(ref_str)
-                    if not verified_snippets:
-                        verified_snippets.append(
-                            (
-                                f_path,
-                                str(chunk.get("content") or "").strip(),
-                                chunk.get("symbol_name"),
-                            )
-                        )
+            f_path = str(chunk.get("file_path") or "").strip()
+            if not f_path or f_path == "unknown":
+                continue
+            content = str(chunk.get("content") or "").strip()
+            sym = chunk.get("symbol_name")
+            imp_only = is_import_only_chunk(content, symbol_name=sym, file_path=f_path)
+            cit_d = {
+                "file_path": f_path,
+                "start_line": chunk.get("start_line"),
+                "end_line": chunk.get("end_line"),
+                "symbol_name": sym,
+            }
+            ref_str = _format_citation_ref(cit_d)
+            if not ref_str:
+                continue
+            if imp_only:
+                if ref_str not in import_only_refs:
+                    import_only_refs.append(ref_str)
+                continue
+            if ref_str not in substantive_refs:
+                substantive_refs.append(ref_str)
+            if content:
+                verified_snippets.append((f_path, content, str(sym) if sym else None))
 
-        evidence_refs = _dedup_preserve_order(evidence_refs, limit=4)
+        evidence_refs = _dedup_preserve_order(
+            substantive_refs if substantive_refs else import_only_refs,
+            limit=4,
+        )
         explained_correctly = _dedup_preserve_order(explained_correctly, limit=4)
         unsupported_claims = _dedup_preserve_order(unsupported_claims, limit=3)
         incorrect_statements = _dedup_preserve_order(incorrect_statements, limit=3)
@@ -969,14 +1243,18 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
 
         outline = self._build_turn_answer_outline(
             turn_number=turn_number,
+            question_id=question_id,
             topic=topic,
             question=question,
+            raw_answer=raw_answer,
             applicable_dims=applicable_dims,
             evidence_refs=evidence_refs,
+            has_substantive_evidence=bool(substantive_refs),
             discrepancies=discrepancies,
             matched_concept=matched_concept,
             blueprint=blueprint,
             explained_correctly=explained_correctly,
+            verified_snippets=verified_snippets,
         )
 
         # Question-scoped improvement recommendation
@@ -1030,14 +1308,18 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
     def _build_turn_answer_outline(
         self,
         turn_number: int,
+        question_id: str,
         topic: str,
         question: str,
+        raw_answer: str,
         applicable_dims: list[str],
         evidence_refs: list[str],
+        has_substantive_evidence: bool,
         discrepancies: list[dict[str, Any]],
         matched_concept: dict[str, Any] | None,
         blueprint: dict[str, Any] | None,
         explained_correctly: list[str],
+        verified_snippets: list[tuple[str, str, str | None]],
     ) -> SuggestedAnswerOutline:
         """Synthesize a question-scoped, strictly evidence-grounded answer improvement outline."""
         q_lower = question.lower()
@@ -1070,7 +1352,7 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
         )
         supporting_evidence = _dedup_preserve_order(evidence_refs or concept_mods, limit=4)
 
-        # Core thesis anchored in actual repository facts
+        # Core thesis anchored in actual repository facts or clear outline goal
         if discrepancies and isinstance(discrepancies[0], dict):
             reality = _clean_prose(str(discrepancies[0].get("actual_codebase_behavior") or ""))
             core_point = (
@@ -1078,8 +1360,6 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
                 if reality
                 else f"Anchor the explanation of `{topic}` in verified repository code."
             )
-        elif expected_list:
-            core_point = expected_list[0]
         elif (
             "purpose" in topic.lower()
             or "problem" in q_lower
@@ -1088,6 +1368,8 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
             or "motivation" in q_lower
         ) and (bp_purpose or bp_problem):
             core_point = bp_purpose or bp_problem
+        elif expected_list:
+            core_point = expected_list[0]
         elif concept_desc:
             core_point = concept_desc
         elif explained_correctly:
@@ -1133,9 +1415,7 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
         ):
             if matched_concept and matched_concept.get("potential_follow_ups"):
                 fu_hint = _clean_prose(str(matched_concept["potential_follow_ups"][0]))
-                tradeoff = (
-                    f"Consider the design trade-off or constraint highlighted by: {fu_hint}"
-                )
+                tradeoff = f"Consider the design trade-off or constraint highlighted by: {fu_hint}"
             elif "decision" in topic.lower() or "why " in q_lower or "trade" in q_lower:
                 tradeoff = (
                     f"State what was gained by choosing the {topic} approach "
@@ -1171,41 +1451,90 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
                     f"Note boundary conditions or failure modes directly observable in {topic}."
                 )
 
-        # Only generate an illustrative example when verified evidence genuinely supports it
-        has_rich_grounding = bool(supporting_evidence) or bool(expected_list) or bool(bp_purpose)
+        # Strict quality gate: compose an illustrative example answer ONLY from verified
+        # repository-sourced facts (never generic evaluator strengths, raw candidate answer text,
+        # imperative planning instructions, or unverified performance metrics).
+        is_purpose_q = (
+            "purpose" in topic.lower()
+            or "problem" in q_lower
+            or "solve" in q_lower
+            or "challenge" in q_lower
+            or "motivation" in q_lower
+        )
+        factual_statements: list[str] = []
+        if discrepancies and isinstance(discrepancies[0], dict):
+            reality = _clean_prose(str(discrepancies[0].get("actual_codebase_behavior") or ""))
+            if reality and not _looks_like_instruction_prompt(reality):
+                factual_statements.append(
+                    f"In `{topic}`, the verified codebase behavior {reality.lstrip('In ').strip()}"
+                    if not reality.lower().startswith(("in ", "the ", "this ", "it "))
+                    else reality
+                )
+        if is_purpose_q:
+            for candidate_fact in (bp_purpose, bp_problem):
+                if (
+                    candidate_fact
+                    and not _looks_like_instruction_prompt(candidate_fact)
+                    and not _looks_like_evaluator_commentary(candidate_fact)
+                ):
+                    factual_statements.append(candidate_fact)
+        if (
+            concept_desc
+            and not _looks_like_instruction_prompt(concept_desc)
+            and not _looks_like_evaluator_commentary(concept_desc)
+        ):
+            factual_statements.append(concept_desc)
+
+        factual_statements = _dedup_preserve_order(factual_statements, limit=2)
+        has_rich_grounding = _passes_illustrative_answer_gate(
+            factual_statements,
+            raw_answer=raw_answer,
+            is_purpose_question=is_purpose_q,
+            has_substantive_evidence=has_substantive_evidence,
+            has_blueprint_purpose=bool(bp_purpose or bp_problem),
+            has_discrepancy=bool(discrepancies),
+        )
+
         illustrative_example: str | None = None
         outline_note: str | None = None
 
         if has_rich_grounding:
-            ev_clause = (
-                f" as seen in {', '.join(supporting_evidence[:2])}" if supporting_evidence else ""
-            )
-            detail_clean = technical_explanation.strip().rstrip(".")
-            core_clean = core_point.strip().rstrip(".")
-            detail_clause = (
-                f" {detail_clean}."
-                if detail_clean and detail_clean != core_clean
-                else ""
-            )
-            tradeoff_clause = (
-                " A key design trade-off here is balancing scope constraints with reliability "
-                "in the current implementation."
-                if tradeoff and ("trade" in q_lower or "decision" in topic.lower())
-                else ""
-            )
+            lead = factual_statements[0].rstrip(".")
+            second = f" {factual_statements[1].rstrip('.')}." if len(factual_statements) > 1 else ""
+            ev_clause = ""
+            if evidence_refs:
+                ev_clause = f" This is grounded in {', '.join(evidence_refs[:2])}."
+            elif verified_snippets:
+                sym_parts = [
+                    f"`{sym}` in `{fp}`" if sym else f"`{fp}`"
+                    for fp, _, sym in verified_snippets[:2]
+                ]
+                ev_clause = f" This is grounded in {', '.join(sym_parts)}."
             illustrative_example = (
-                f"Illustrative example (Turn #{turn_number}): {core_clean}{ev_clause}."
-                f"{detail_clause}{tradeoff_clause}"
+                f"Illustrative example (Turn #{turn_number}, {question_id}): "
+                f"{lead}.{second}{ev_clause}"
             ).strip()
-            if not evidence_refs:
+            if not has_substantive_evidence:
                 outline_note = (
-                    "Grounded in repository knowledge profile; verify exact line-level "
-                    "behavior in the referenced modules."
+                    "Grounded in repository knowledge profile/documentation; inspect exact "
+                    "implementation symbols in the referenced modules for deeper code detail."
                 )
         else:
+            if evidence_refs and not has_substantive_evidence:
+                missing_reason = "only import-level stubs were retrieved"
+            elif (
+                factual_statements
+                and _token_overlap_ratio(" ".join(factual_statements), raw_answer) > 0.65
+            ):
+                missing_reason = (
+                    "deterministic synthesis cannot provide a distinct example beyond "
+                    "the candidate's phrasing"
+                )
+            else:
+                missing_reason = "insufficient substantive repository code evidence was retrieved"
             outline_note = (
-                "Insufficient repository code evidence was retrieved for this question to "
-                "compose a grounded example answer; inspect the relevant source modules directly."
+                f"Insufficient repository code evidence for `{topic}` ({missing_reason}); "
+                "use the structured outline above and inspect the target modules directly."
             )
 
         return SuggestedAnswerOutline(
@@ -1234,11 +1563,18 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
                     c_id = cl.get("claim_id")
                     stmt = cl.get("statement") or cl.get("quote")
                     if c_id and stmt:
-                        claims_map[str(c_id)] = _clean_prose(str(stmt))
+                        cleaned_s = _clean_prose(str(stmt))
+                        if cleaned_s and not is_conversational_filler(cleaned_s):
+                            claims_map[str(c_id)] = cleaned_s
                 elif hasattr(cl, "claim_id") and hasattr(cl, "statement"):
                     stmt = getattr(cl, "statement", None) or getattr(cl, "quote", None)
                     if cl.claim_id and stmt:
-                        claims_map[str(cl.claim_id)] = _clean_prose(str(stmt))
+                        cleaned_s = _clean_prose(str(stmt))
+                        if cleaned_s and not is_conversational_filler(cleaned_s):
+                            claims_map[str(cl.claim_id)] = cleaned_s
+
+            turn_substantive: list[EvidenceHighlight] = []
+            turn_import_only: list[EvidenceHighlight] = []
 
             for v in verifications:
                 if not isinstance(v, dict):
@@ -1256,6 +1592,22 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
                 reasoning = _clean_prose(str(v.get("reasoning") or ""))
                 v_claim_id = str(v.get("claim_id") or "")
                 matched_quote = claims_map.get(v_claim_id)
+                cit_chunk_refs = _citations_to_chunk_refs(citations)
+
+                # Exclude unverified quantitative/SLA portions from [SUPPORTED] evidence highlights
+                if matched_quote and verdict == ClaimVerdict.SUPPORTED:
+                    sub_parts = split_performance_metric_clauses(matched_quote)
+                    supported_parts = [
+                        p
+                        for p in sub_parts
+                        if not (
+                            has_unverified_performance_metric(p)
+                            and not is_metric_literally_in_chunks(p, cit_chunk_refs)
+                        )
+                    ]
+                    if not supported_parts:
+                        continue
+                    matched_quote = "; ".join(supported_parts)
 
                 for cit in citations:
                     c_dict = (
@@ -1272,8 +1624,28 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
                     sym = c_dict.get("symbol_name")
                     snippet = c_dict.get("snippet")
                     cit_rationale = _clean_prose(str(c_dict.get("rationale") or ""))
+                    imp_only = bool(
+                        snippet
+                        and is_import_only_chunk(str(snippet), symbol_name=sym, file_path=f_path)
+                    )
 
-                    if cit_rationale:
+                    # Do not surface import-only stubs as [SUPPORTED] proof of behavioral claims
+                    if imp_only and verdict == ClaimVerdict.SUPPORTED:
+                        if matched_quote and _BEHAVIORAL_CLAIM_RE.search(matched_quote):
+                            continue
+
+                    hl_verdict: ClaimVerdict = verdict
+                    if imp_only:
+                        item_explanation = (
+                            f"Import-only header snippet in `{f_path}` "
+                            "(does not independently establish runtime behavior)."
+                        )
+                        hl_verdict = (
+                            ClaimVerdict.UNVERIFIED_INSUFFICIENT_EVIDENCE
+                            if verdict == ClaimVerdict.SUPPORTED
+                            else verdict
+                        )
+                    elif cit_rationale:
                         item_explanation = cit_rationale
                     elif reasoning and (len(citations) <= 1 or f_path in reasoning):
                         item_explanation = reasoning
@@ -1291,18 +1663,22 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
 
                     fallback_claim = item_explanation[:120]
                     claim_str = matched_quote or fallback_claim
-                    highlights.append(
-                        EvidenceHighlight(
-                            claim_quote=claim_str,
-                            verdict=verdict,
-                            file_path=f_path,
-                            start_line=s_line,
-                            end_line=e_line,
-                            symbol_name=sym,
-                            snippet=snippet,
-                            explanation=item_explanation,
-                        )
+                    hl = EvidenceHighlight(
+                        claim_quote=claim_str,
+                        verdict=hl_verdict,
+                        file_path=f_path,
+                        start_line=s_line,
+                        end_line=e_line,
+                        symbol_name=sym,
+                        snippet=snippet,
+                        explanation=item_explanation,
                     )
+                    if imp_only:
+                        turn_import_only.append(hl)
+                    else:
+                        turn_substantive.append(hl)
+
+            highlights.extend(turn_substantive if turn_substantive else turn_import_only)
 
         return highlights
 
@@ -1451,13 +1827,14 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
                 if isinstance(v, dict) and v.get("claim_id"):
                     verif_by_id[str(v["claim_id"])] = v
 
+            turn_chunks = [c for c in (turn.get("context_chunks") or []) if isinstance(c, dict)]
             seen_turn_stmts: set[str] = set()
             for cl in claims:
                 if not isinstance(cl, dict):
                     continue
                 claim_id = str(cl.get("claim_id") or "")
                 stmt = _clean_prose(str(cl.get("statement") or cl.get("quote") or ""))
-                if not stmt or stmt.lower() in seen_turn_stmts:
+                if not stmt or is_conversational_filler(stmt) or stmt.lower() in seen_turn_stmts:
                     continue
                 seen_turn_stmts.add(stmt.lower())
                 category = str(cl.get("category") or "implementation").lower()
@@ -1477,7 +1854,7 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
                     )
                     if r is not None
                 ]
-                basis = self._resolve_evidence_basis(
+                upstream_basis = self._resolve_evidence_basis(
                     raw_basis=str(v.get("evidence_basis") or "") or None,
                     verdict=verdict,
                     category=category,
@@ -1486,7 +1863,7 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
                 )
                 reasoning = _clean_prose(str(v.get("reasoning") or ""))
                 if not reasoning:
-                    reasoning = f"Classified as {basis.replace('_', ' ')}."
+                    reasoning = f"Classified as {upstream_basis.replace('_', ' ')}."
 
                 resolved_by = resolved_turns_map.get(idx)
                 is_resolved = bool(
@@ -1504,21 +1881,82 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
                 elif is_resolved and resolved_by is not None:
                     res_note = f"Resolved in follow-up Turn #{resolved_by}."
 
-                items.append(
-                    ClaimReviewItem(
-                        claim_id=claim_id or f"t{seq_turn_num}_{len(items) + 1}",
-                        turn_number=seq_turn_num,
-                        topic=topic,
-                        statement=stmt,
-                        category=category,
-                        evidence_basis=basis,
-                        verdict=verdict,
-                        explanation=reasoning,
-                        evidence_references=_dedup_preserve_order(ev_refs, limit=3),
-                        is_retracted_or_resolved=is_resolved,
-                        resolution_note=res_note,
-                    )
+                all_imp_only = _citations_are_all_import_only(raw_cits, turn_chunks)
+                cit_chunk_refs = _citations_to_chunk_refs(raw_cits)
+                sub_parts = (
+                    split_performance_metric_clauses(stmt)
+                    if verdict == ClaimVerdict.SUPPORTED.value
+                    else [stmt]
                 )
+
+                for part_idx, part_stmt in enumerate(sub_parts):
+                    item_basis = upstream_basis
+                    item_verdict = verdict
+                    item_reasoning = reasoning
+                    item_category = category
+                    item_ev_refs = _dedup_preserve_order(ev_refs, limit=3)
+                    hist_basis: str | None = None
+                    assess_note: str | None = None
+
+                    if (
+                        verdict == ClaimVerdict.SUPPORTED.value
+                        and has_unverified_performance_metric(part_stmt)
+                        and not is_metric_literally_in_chunks(part_stmt, cit_chunk_refs)
+                    ):
+                        item_basis = EvidenceBasis.UNSUPPORTED.value
+                        item_verdict = ClaimVerdict.UNVERIFIED_INSUFFICIENT_EVIDENCE.value
+                        item_category = "benchmark"
+                        item_ev_refs = []
+                        hist_basis = upstream_basis
+                        assess_note = (
+                            "Current report assessment: quantitative performance, throughput, "
+                            "or SLA claim cannot be verified from implementation code alone "
+                            "without benchmark or measurement evidence."
+                        )
+                        item_reasoning = assess_note
+                    elif (
+                        verdict == ClaimVerdict.SUPPORTED.value
+                        and upstream_basis == EvidenceBasis.VERIFIED_IMPLEMENTATION.value
+                        and all_imp_only
+                    ):
+                        hist_basis = upstream_basis
+                        if _BEHAVIORAL_CLAIM_RE.search(part_stmt):
+                            item_basis = EvidenceBasis.INSUFFICIENT_EVIDENCE.value
+                            item_verdict = ClaimVerdict.UNVERIFIED_INSUFFICIENT_EVIDENCE.value
+                            assess_note = (
+                                "Current report assessment: cited snippet(s) contain only "
+                                "import statements and do not establish runtime behavior."
+                            )
+                        else:
+                            item_basis = EvidenceBasis.REASONABLE_INFERENCE.value
+                            assess_note = (
+                                "Current report assessment: import statement confirms a "
+                                "dependency reference only, not runtime implementation details."
+                            )
+                        item_reasoning = assess_note
+
+                    sub_id = (
+                        f"{claim_id}.{part_idx + 1}"
+                        if len(sub_parts) > 1 and claim_id
+                        else (claim_id or f"t{seq_turn_num}_{len(items) + 1}")
+                    )
+                    items.append(
+                        ClaimReviewItem(
+                            claim_id=sub_id,
+                            turn_number=seq_turn_num,
+                            topic=topic,
+                            statement=part_stmt,
+                            category=item_category,
+                            evidence_basis=item_basis,
+                            verdict=item_verdict,
+                            explanation=item_reasoning,
+                            evidence_references=item_ev_refs,
+                            is_retracted_or_resolved=is_resolved,
+                            resolution_note=res_note,
+                            historical_evidence_basis=hist_basis,
+                            report_assessment_note=assess_note,
+                        )
+                    )
 
         return items
 
@@ -1530,10 +1968,14 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
         memory: dict[str, Any] | None,
         primary_count: int,
         follow_up_count: int,
+        resolved_concepts: set[str] | None = None,
+        resolved_turns_map: dict[int, int] | None = None,
     ) -> tuple[list[ConceptFinding], list[ConceptFinding], InterviewCoverageAnalysis]:
         """Construct 5-stage blueprint coverage accounting and separate concept strengths/gaps."""
         coverage_map = (memory.get("coverage") or {}) if isinstance(memory, dict) else {}
         bp_concepts = (blueprint.get("concepts") or []) if isinstance(blueprint, dict) else []
+        r_concepts = resolved_concepts or set()
+        r_turns = resolved_turns_map or {}
 
         # Map concept_id -> 1-based turns evaluated for that concept
         turns_by_cid: dict[str, list[TurnScorecard]] = {}
@@ -1609,20 +2051,51 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
                         if matched_scs
                         else 0.0
                     )
-                    has_incorrect = any(sc.incorrect_statements for sc in matched_scs)
+                    unresolved_scs = [
+                        sc
+                        for sc in matched_scs
+                        if sc.incorrect_statements and sc.turn_index not in r_turns
+                    ]
+                    has_unresolved_incorrect = bool(unresolved_scs) and cid not in r_concepts
+                    had_resolved_contradiction = bool(
+                        any(sc.incorrect_statements for sc in matched_scs)
+                        and not has_unresolved_incorrect
+                    )
+                    latest_sc = matched_scs[-1] if matched_scs else None
+                    remaining_missing = (
+                        latest_sc.missing_reasoning
+                        if had_resolved_contradiction and latest_sc is not None
+                        else [m for sc in matched_scs for m in sc.missing_reasoning]
+                    )
 
                     if (
-                        u_status in ("confident", "conceptual_only")
-                        and not has_incorrect
-                        and (not matched_scs or avg_sc >= 7.0)
+                        not has_unresolved_incorrect
+                        and (
+                            u_status in ("confident", "conceptual_only")
+                            or (
+                                had_resolved_contradiction
+                                and latest_sc is not None
+                                and latest_sc.overall_score >= 7.0
+                            )
+                        )
+                        and (not matched_scs or avg_sc >= 7.0 or had_resolved_contradiction)
+                        and not (had_resolved_contradiction and remaining_missing)
                     ):
                         understood_cnt += 1
-                        summary_txt = (
-                            f"Demonstrated {u_status.replace('_', ' ')} understanding "
-                            f"(score {avg_sc:.1f}/10 across {len(matched_scs)} turn(s))."
-                            if matched_scs
-                            else "Explored with sound demonstrated understanding."
-                        )
+                        if had_resolved_contradiction and latest_sc is not None:
+                            fu_turn_num = latest_sc.turn_index + 1
+                            summary_txt = (
+                                f"Clarified accurately in follow-up Turn #{fu_turn_num} "
+                                f"after an initial discrepancy (follow-up score "
+                                f"{latest_sc.overall_score:.1f}/10)."
+                            )
+                        elif matched_scs:
+                            summary_txt = (
+                                f"Demonstrated {u_status.replace('_', ' ')} understanding "
+                                f"(score {avg_sc:.1f}/10 across {len(matched_scs)} turn(s))."
+                            )
+                        else:
+                            summary_txt = "Explored with sound demonstrated understanding."
                         concept_strengths.append(
                             ConceptFinding(
                                 concept_name=cname,
@@ -1638,17 +2111,17 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
                     else:
                         partial_cnt += 1
                         gap_reasons: list[str] = []
-                        if has_incorrect:
+                        if has_unresolved_incorrect:
                             gap_reasons.append("factual contradiction against codebase evidence")
-                        for sc in matched_scs:
-                            if sc.missing_reasoning:
-                                gap_reasons.append(sc.missing_reasoning[0])
-                                break
-                            if sc.unsupported_claims:
-                                gap_reasons.append(
-                                    f"unverified claim: {sc.unsupported_claims[0][:80]}"
-                                )
-                                break
+                        if remaining_missing:
+                            gap_reasons.append(remaining_missing[0])
+                        else:
+                            for sc in matched_scs:
+                                if sc.unsupported_claims:
+                                    gap_reasons.append(
+                                        f"unverified claim: {sc.unsupported_claims[0][:80]}"
+                                    )
+                                    break
                         summary_txt = (
                             "; ".join(gap_reasons)
                             if gap_reasons
@@ -1659,7 +2132,7 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
                                 concept_name=cname,
                                 stage=s_label,
                                 status="gap"
-                                if (u_status == "misunderstood" or has_incorrect)
+                                if (u_status == "misunderstood" or has_unresolved_incorrect)
                                 else "partial",
                                 understanding_level=u_status
                                 if u_status != "untested"
@@ -1784,8 +2257,9 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
         for sc in turn_scorecards or []:
             sc_by_topic.setdefault(sc.topic, sc)
 
-        # Priority 1: Address detected codebase discrepancies
-        for disc in discrepancies:
+        # Priority 1: Address unresolved codebase discrepancies (never drill resolved ones)
+        unresolved_discs = [d for d in discrepancies if not d.is_resolved]
+        for disc in unresolved_discs:
             ref_file = (
                 disc.citation.file_path
                 if disc.citation and disc.citation.file_path != "unknown"
@@ -1828,12 +2302,18 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
             )
             q_idx += 1
 
-        # Priority 2: Address weak topics lacking direct discrepancies
-        covered_topics = {disc.topic for disc in discrepancies}
+        # Priority 2: Address weak topics lacking unresolved discrepancies
+        covered_topics = {disc.topic for disc in unresolved_discs}
+        resolved_topics = {disc.topic for disc in discrepancies if disc.is_resolved}
         for topic in weak_topics:
             if topic in covered_topics:
                 continue
-            orig_sc = sc_by_topic.get(topic)
+            topic_scs = [sc for sc in (turn_scorecards or []) if sc.topic == topic]
+            latest_sc = topic_scs[-1] if topic_scs else None
+            if topic in resolved_topics and latest_sc and latest_sc.overall_score >= 7.0:
+                if not latest_sc.missing_reasoning:
+                    continue
+            orig_sc = latest_sc or sc_by_topic.get(topic)
             turn_num = orig_sc.turn_index + 1 if orig_sc else 1
             ref_file = None
             if orig_sc and orig_sc.relevant_evidence:
@@ -1842,13 +2322,13 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
                     ref_file = m.group(1)
 
             focus_gap = (
-                orig_sc.missing_reasoning[0]
+                orig_sc.missing_reasoning[0].rstrip(".")
                 if orig_sc and orig_sc.missing_reasoning
                 else f"concrete mechanics, boundaries, and failure behavior of {topic}"
             )
             prompt = (
                 f"Without repeating earlier points, trace how `{topic}` in `{repo_id}` handles "
-                f"{focus_gap.rstrip('.')}. What concrete inputs or failure cases matter most?"
+                f"{focus_gap}. What concrete inputs or failure cases matter most?"
             )
             hint_target = f"`{ref_file}`" if ref_file else topic
             questions.append(
@@ -2036,10 +2516,9 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
                         gaps.append(cw)
 
         for d in discrepancies:
-            status_tag = " (clarified in follow-up)" if d.is_resolved else ""
-            gap_desc = (
-                f"Contradicted codebase reality in {d.topic}{status_tag}: {d.candidate_assertion}"
-            )
+            if d.is_resolved:
+                continue
+            gap_desc = f"Contradicted codebase reality in {d.topic}: {d.candidate_assertion}"
             if gap_desc not in gaps and len(gaps) < 6:
                 gaps.append(gap_desc)
 
@@ -2054,6 +2533,72 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
 
         return strengths[:5], gaps[:5]
 
+    def _build_stage_specific_exercise(
+        self,
+        stage_label: str,
+        concept_name: str,
+        summary_gap: str,
+        mods: list[str],
+        already_understood: str | None = None,
+    ) -> tuple[str, str]:
+        """Build a concrete, stage-appropriate revision exercise and observable goal."""
+        stage_low = (stage_label or "").lower()
+        mod_txt = ", ".join(f"`{m}`" for m in mods[:2]) or f"`{concept_name}`"
+        understood_prefix = (
+            f"Building on what you explained ({already_understood.rstrip('.')}), "
+            if already_understood
+            else ""
+        )
+
+        if "project understanding" in stage_low or "purpose" in concept_name.lower():
+            exercise = (
+                f"{understood_prefix}practice explaining `{concept_name}` in 45 seconds: "
+                "identify the intended user, describe the original workflow problem, and state "
+                "how this repository improves existing alternatives."
+            )
+            goal = (
+                f"Deliver a concise 45-second pitch linking target users, problem, and core value "
+                f"for `{concept_name}`."
+            )
+            return exercise, goal
+
+        if "system architecture" in stage_low:
+            exercise = (
+                f"{understood_prefix}trace one end-to-end request across {mod_txt}: identify "
+                "where input validation, business logic, and persistent storage boundaries sit."
+            )
+            goal = (
+                f"Map request lifecycle, component responsibilities, and storage boundaries across "
+                f"{mod_txt}."
+            )
+            return exercise, goal
+
+        if "engineering decision" in stage_low or "decision" in concept_name.lower():
+            exercise = (
+                f"{understood_prefix}compare the chosen `{concept_name}` design against one "
+                "realistic alternative, naming the constraint it optimizes and one limit."
+            )
+            goal = (
+                f"Justify `{concept_name}` with explicit constraints, rejected alternatives, and "
+                "practical trade-offs."
+            )
+            return exercise, goal
+
+        if "implementation" in stage_low:
+            exercise = (
+                f"{understood_prefix}walk through the key functions and control flow in {mod_txt}, "
+                f"focusing on the gap: {summary_gap.rstrip('.')}."
+            )
+            goal = f"Cite exact functions, data structures, and failure behavior in {mod_txt}."
+            return exercise, goal
+
+        exercise = (
+            f"{understood_prefix}revisit {mod_txt} to resolve `{summary_gap.rstrip('.')}` "
+            "with direct code-level evidence."
+        )
+        goal = f"Resolve `{concept_name}` with concrete repository evidence."
+        return exercise, goal
+
     def _build_revision_roadmap(
         self,
         discrepancies: list[DiscrepancyExplanation],
@@ -2062,15 +2607,26 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
         weak_topics: list[str],
         coverage_analysis: InterviewCoverageAnalysis,
         blueprint: dict[str, Any] | None,
+        turn_scorecards: list[TurnScorecard] | None = None,
+        concept_strengths: list[ConceptFinding] | None = None,
     ) -> list[RevisionRoadmapItem]:
-        """Build a deduplicated, prioritized study roadmap anchored in repo files."""
+        """Build a deduplicated, prioritized study roadmap anchored in repo files and stages."""
         items: list[RevisionRoadmapItem] = []
         seen_topics: set[str] = set()
         prio = 1
 
-        # 1. Unresolved contradictions first, then resolved contradictions for consolidation
-        sorted_disc = sorted(discrepancies, key=lambda d: (d.is_resolved, d.turn_number))
-        for disc in sorted_disc:
+        sc_by_topic: dict[str, TurnScorecard] = {}
+        for sc in turn_scorecards or []:
+            sc_by_topic[sc.topic.lower()] = sc
+        strength_by_topic: dict[str, str] = {}
+        for cs in concept_strengths or []:
+            strength_by_topic[cs.concept_name.lower()] = cs.summary
+
+        # 1. Unresolved material contradictions strictly first (resolved contradictions excluded)
+        for disc in sorted(
+            [d for d in discrepancies if not d.is_resolved],
+            key=lambda d: d.turn_number,
+        ):
             key = disc.topic.lower()
             if key in seen_topics:
                 continue
@@ -2080,13 +2636,12 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
                 if disc.citation and disc.citation.file_path != "unknown"
                 else []
             )
-            res_label = "Resolved discrepancy" if disc.is_resolved else "Unresolved contradiction"
             items.append(
                 RevisionRoadmapItem(
                     priority=prio,
                     topic_or_concept=disc.topic,
                     why_it_matters=(
-                        f"{res_label} from Turn #{disc.turn_number}: "
+                        f"Unresolved contradiction from Turn #{disc.turn_number}: "
                         f"actual codebase shows '{disc.codebase_reality}'."
                     ),
                     target_files_or_modules=files,
@@ -2096,32 +2651,47 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
             )
             prio += 1
 
-        # 2. Concept gaps / partial understanding
-        for cg in concept_gaps:
+        # 2. Demonstrated misunderstandings & partial concept understanding (stage-specific)
+        ordered_gaps = sorted(
+            concept_gaps,
+            key=lambda cg: 0 if cg.status == "gap" else 1,
+        )
+        for cg in ordered_gaps:
             key = cg.concept_name.lower()
             if key in seen_topics:
                 continue
             seen_topics.add(key)
             mods = [m.strip("`") for m in cg.supporting_modules]
-            mod_target = ", ".join(cg.supporting_modules) or "its core module"
             u_label = cg.understanding_level.replace("_", " ")
+            matched_sc = sc_by_topic.get(key)
+            understood_hint = (
+                matched_sc.explained_correctly[0]
+                if matched_sc and matched_sc.explained_correctly
+                else strength_by_topic.get(key)
+            )
+            exercise, goal = self._build_stage_specific_exercise(
+                stage_label=cg.stage,
+                concept_name=cg.concept_name,
+                summary_gap=cg.summary,
+                mods=mods,
+                already_understood=understood_hint,
+            )
             items.append(
                 RevisionRoadmapItem(
                     priority=prio,
                     topic_or_concept=cg.concept_name,
                     why_it_matters=f"Assessed as {u_label}: {cg.summary}",
                     target_files_or_modules=mods,
-                    what_to_review_and_practice=(
-                        f"Trace {cg.concept_name} end-to-end across {mod_target} "
-                        "focusing on data flow and error conditions."
-                    ),
-                    verification_goal=f"Explain {cg.concept_name} without omitting core steps.",
+                    what_to_review_and_practice=exercise,
+                    verification_goal=goal,
                 )
             )
             prio += 1
 
-        # 3. Unsupported claims lacking verified evidence
+        # 3. Relevant unsupported technical claims (skipping conversational filler)
         for cr in claim_reviews:
+            if is_conversational_filler(cr.statement):
+                continue
             if cr.evidence_basis in (
                 EvidenceBasis.UNSUPPORTED.value,
                 EvidenceBasis.INSUFFICIENT_EVIDENCE.value,
@@ -2130,6 +2700,14 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
                 if key in seen_topics:
                     continue
                 seen_topics.add(key)
+                matched_sc = sc_by_topic.get(key)
+                ref_mods: list[str] = []
+                if matched_sc:
+                    for ev in matched_sc.relevant_evidence:
+                        m = re.search(r"`([^`]+)`", ev)
+                        if m and m.group(1) not in ref_mods:
+                            ref_mods.append(m.group(1))
+                mod_desc = ", ".join(f"`{m}`" for m in ref_mods[:2]) or f"`{cr.topic}`"
                 items.append(
                     RevisionRoadmapItem(
                         priority=prio,
@@ -2138,23 +2716,25 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
                             f"Turn #{cr.turn_number} included an unverified assertion: "
                             f"'{cr.statement[:90]}'."
                         ),
-                        target_files_or_modules=[],
+                        target_files_or_modules=ref_mods[:3],
                         what_to_review_and_practice=(
-                            f"Verify concrete implementation evidence in `{cr.topic}` before "
-                            "citing specific metrics or components."
+                            f"Verify the assertion directly against {mod_desc} and separate "
+                            "observed implementation from assumptions."
                         ),
                         verification_goal=(
-                            "Cite verified files or functions when explaining performance."
+                            f"Ground claims about `{cr.topic}` in verified files or symbols."
                         ),
                     )
                 )
                 prio += 1
 
-        # 4. Weak topics fallback
+        # 4. Weak topics fallback (excluding topics already resolved in follow-ups)
+        resolved_topics = {d.topic.lower() for d in discrepancies if d.is_resolved}
         for wt in weak_topics:
-            if wt.lower() in seen_topics:
+            key = wt.lower()
+            if key in seen_topics or key in resolved_topics:
                 continue
-            seen_topics.add(wt.lower())
+            seen_topics.add(key)
             items.append(
                 RevisionRoadmapItem(
                     priority=prio,
@@ -2171,7 +2751,7 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
             )
             prio += 1
 
-        # 5. Untested blueprint priorities (never framed as candidate weaknesses)
+        # 5. Untested blueprint priorities (kept clearly separated as unexplored extensions)
         if len(items) < 5 and isinstance(blueprint, dict):
             for raw_c in blueprint.get("concepts") or []:
                 if len(items) >= 5:
@@ -2188,19 +2768,24 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
                         for m in raw_c.get("relevant_modules") or []
                         if isinstance(m, str) and m.strip()
                     ][:3]
-                    mod_txt = ", ".join(f"`{m}`" for m in mods) or cname
+                    st_label = _stage_label(str(raw_c.get("stage") or ""))
+                    exercise, goal = self._build_stage_specific_exercise(
+                        stage_label=st_label,
+                        concept_name=cname,
+                        summary_gap="unexplored during interview turn budget",
+                        mods=mods,
+                    )
                     items.append(
                         RevisionRoadmapItem(
                             priority=prio,
                             topic_or_concept=f"{cname} (Unexplored Area)",
                             why_it_matters=(
-                                "Outside this session's turn budget; prepare for deeper follow-ups."
+                                "Outside this session's turn budget (not a demonstrated weakness); "
+                                "prepare for deeper follow-ups."
                             ),
                             target_files_or_modules=mods,
-                            what_to_review_and_practice=(
-                                f"Inspect {mod_txt} and outline key decisions and failure modes."
-                            ),
-                            verification_goal=f"Explain `{cname}` with file-level grounding.",
+                            what_to_review_and_practice=exercise,
+                            verification_goal=goal,
                         )
                     )
                     prio += 1
@@ -2395,34 +2980,46 @@ class DeterministicReportSynthesizer(BaseReportSynthesizer):
         growth_areas: list[str],
         revision_roadmap: list[RevisionRoadmapItem] | None = None,
     ) -> list[str]:
-        """Generate concrete self-study recommendations anchored in findings."""
+        """Generate distinct self-study recommendations without repeating roadmap prose verbatim."""
         recs: list[str] = []
+        roadmap_texts = {
+            r.what_to_review_and_practice.strip().lower()
+            for r in (revision_roadmap or [])
+            if r.what_to_review_and_practice
+        }
+        resolved_topics = {d.topic for d in discrepancies if d.is_resolved}
 
         for d in discrepancies:
-            if d.citation and d.citation.file_path != "unknown":
-                recs.append(f"Review `{d.citation.file_path}` to clarify {d.topic} functionality.")
+            if not d.is_resolved and d.citation and d.citation.file_path != "unknown":
+                recs.append(
+                    f"Reconcile `{d.topic}` against `{d.citation.file_path}` "
+                    "before your next session."
+                )
 
         for t in weak_topics:
-            recs.append(
-                f"Conduct a code-trace of the {t} module and document its primary data flow."
-            )
+            if t not in resolved_topics:
+                recs.append(
+                    f"Prepare a concise walkthrough of `{t}` citing exact entrypoints and outputs."
+                )
 
         if revision_roadmap:
             for r_item in revision_roadmap:
-                if len(recs) >= 5:
+                if len(recs) >= 4:
                     break
-                candidate_rec = r_item.what_to_review_and_practice
-                if candidate_rec and candidate_rec not in recs:
-                    recs.append(candidate_rec)
+                if (
+                    r_item.verification_goal
+                    and r_item.verification_goal.lower() not in roadmap_texts
+                ):
+                    recs.append(f"{r_item.topic_or_concept}: {r_item.verification_goal}")
 
         for g in growth_areas:
-            if len(recs) < 5:
-                recs.append(f"Address identified growth area: {g}")
+            if len(recs) < 4 and g.strip().lower() not in roadmap_texts:
+                recs.append(f"Focus next practice on: {g}")
 
         if not recs:
             recs = [
-                "Inspect core execution paths to back summaries with exact function references.",
-                "Review error handling, timeouts, and architectural trade-offs in untested areas.",
+                "Practice 45-second problem-and-architecture summaries backed by concrete files.",
+                "Review error handling, timeouts, and trade-offs across untested modules.",
             ]
 
         return _dedup_preserve_order(recs, limit=5)

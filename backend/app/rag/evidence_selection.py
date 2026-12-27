@@ -250,10 +250,12 @@ def select_diverse_evidence(
     file_counts: dict[str, int] = {}
     doc_count = 0
 
-    # Pass 1: maximize unique file coverage (max 1 chunk per file), respect doc cap
-    for _, neg_idx, doc_f, _, item in scored:
+    # Pass 1: maximize unique file coverage, skipping import-only when code exists
+    for _, neg_idx, doc_f, imp_f, item in scored:
         if len(selected) >= max_results:
             break
+        if imp_f and has_non_doc_code:
+            continue
         fp_key = str(_get_field(item, "file_path", "") or "").lower()
         if doc_f and doc_count >= doc_cap:
             continue
@@ -265,11 +267,13 @@ def select_diverse_evidence(
         if doc_f:
             doc_count += 1
 
-    # Pass 2: fill remaining slots up to max 2 per file if needed
-    for _, neg_idx, doc_f, _, item in scored:
+    # Pass 2: fill remaining slots up to max 2 per file, avoiding import-only when code exists
+    for _, neg_idx, doc_f, imp_f, item in scored:
         if len(selected) >= max_results:
             break
         if neg_idx in selected_ids:
+            continue
+        if imp_f and has_non_doc_code:
             continue
         fp_key = str(_get_field(item, "file_path", "") or "").lower()
         if doc_f and doc_count >= doc_cap:

@@ -286,8 +286,11 @@ class TestPhase8EPersonalizedReports:
         assert len(sc.full_candidate_answer) > 700
         assert "Additional verified technical detail" in sc.full_candidate_answer
         assert sc.suggested_answer_outline is not None
-        assert sc.suggested_answer_outline.evidence_sufficient_for_example is True
-        assert sc.suggested_answer_outline.illustrative_example_answer is not None
+        # Phase 8E.1 strict quality gate withholds illustrative answer when only evaluator
+        # strengths / candidate phrasing exist without blueprint or discrepancy facts.
+        assert sc.suggested_answer_outline.evidence_sufficient_for_example is False
+        assert sc.suggested_answer_outline.illustrative_example_answer is None
+        assert sc.suggested_answer_outline.outline_note is not None
 
         md = export_report_to_markdown(report)
         assert "Additional verified technical detail covering retry idempotency keys." in md

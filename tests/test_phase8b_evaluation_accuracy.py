@@ -612,7 +612,11 @@ class TestSemanticCalibrationFeedbackAndCompatibility:
             "int_legacy", "org/repo", [legacy_turn]
         )
         assert len(legacy_report.dimensional_breakdown) == 4
-        assert all(d.applicable is True for d in legacy_report.dimensional_breakdown)
+        expected_app = set(legacy_report.turn_scorecards[0].applicable_dimensions)
+        assert all(
+            d.applicable is (d.dimension_name in expected_app)
+            for d in legacy_report.dimensional_breakdown
+        )
         assert legacy_report.overall_score == 7.5
 
         # New question-aware report excludes inapplicable dimensions from markdown scores

@@ -132,6 +132,8 @@ export interface ClaimReviewItem {
   evidence_references: string[];
   is_retracted_or_resolved: boolean;
   resolution_note?: string | null;
+  historical_evidence_basis?: string | null;
+  report_assessment_note?: string | null;
 }
 
 export interface StageCoverageSummary {

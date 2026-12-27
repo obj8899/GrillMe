@@ -46,7 +46,14 @@ def _sanitize_text(text: str) -> str:
         .replace("<iframe", "&lt;iframe")
         .replace("</iframe>", "&lt;/iframe&gt;")
     )
+    clean = re.sub(r"(?<!\.)\.\.(?!\.)", ".", clean)
     return clean.strip()
+
+
+def _join_prose_items(items: list[str]) -> str:
+    """Join prose bullet fragments cleanly without awkward '.;' punctuation."""
+    cleaned = [_sanitize_text(i).rstrip(" ;.") for i in items if i and i.strip()]
+    return "; ".join(cleaned)
 
 
 def _adaptive_code_fence(code: str) -> str:
@@ -135,10 +142,13 @@ def export_report_to_markdown(report: ComprehensiveReport) -> str:
         for dim in report.dimensional_breakdown:
             name = DIMENSION_DISPLAY_NAMES.get(dim.dimension_name, dim.dimension_name)
             if not dim.applicable:
-                lines.append(f"| **{name}** | — | — | Not applicable to asked questions | — |")
+                lines.append(
+                    f"| **{name}** | Not Assessed | Not Assessed | "
+                    "Not applicable to asked questions | — |"
+                )
                 continue
-            str_list = "; ".join(dim.top_strengths) if dim.top_strengths else "—"
-            gap_list = "; ".join(dim.common_gaps) if dim.common_gaps else "—"
+            str_list = _join_prose_items(dim.top_strengths) if dim.top_strengths else "—"
+            gap_list = _join_prose_items(dim.common_gaps) if dim.common_gaps else "—"
             row = (
                 f"| **{name}** | {dim.average_score:.1f} | {dim.ten_scale_score:.1f} | "
                 f"{_escape_table_cell(str_list)} | {_escape_table_cell(gap_list)} |"
@@ -313,10 +323,19 @@ def export_report_to_markdown(report: ComprehensiveReport) -> str:
             if cr.is_retracted_or_resolved:
                 basis_label = f"{basis_label} (Resolved)"
             ev_txt = ", ".join(cr.evidence_references) if cr.evidence_references else "—"
+            exp_txt = _sanitize_text(cr.explanation)
+            if cr.historical_evidence_basis and cr.historical_evidence_basis != cr.evidence_basis:
+                hist_label = _EVIDENCE_BASIS_LABELS.get(
+                    cr.historical_evidence_basis, cr.historical_evidence_basis
+                )
+                exp_txt = (
+                    f"{exp_txt} (Historical upstream evaluation: {hist_label}; "
+                    "official score preserved.)"
+                )
             lines.append(
                 f"| #{cr.turn_number} | {_escape_table_cell(_sanitize_text(cr.statement))} | "
                 f"{_escape_table_cell(basis_label)} | "
-                f"{_escape_table_cell(_sanitize_text(cr.explanation))} | "
+                f"{_escape_table_cell(exp_txt)} | "
                 f"{_escape_table_cell(ev_txt)} |"
             )
         lines.append("")
@@ -409,18 +428,17 @@ def export_report_to_markdown(report: ComprehensiveReport) -> str:
 
             strengths_to_show = sc.explained_correctly or sc.key_strengths
             if strengths_to_show:
-                joined_s = "; ".join(_sanitize_text(s) for s in strengths_to_show)
-                lines.append(f"- **Explained Correctly:** {joined_s}")
+                lines.append(f"- **Explained Correctly:** {_join_prose_items(strengths_to_show)}")
             gaps_to_show = sc.missing_reasoning or sc.key_gaps
             if gaps_to_show:
-                joined_g = "; ".join(_sanitize_text(g) for g in gaps_to_show)
-                lines.append(f"- **Missing Reasoning / Gaps:** {joined_g}")
+                lines.append(f"- **Missing Reasoning / Gaps:** {_join_prose_items(gaps_to_show)}")
             if sc.incorrect_statements:
-                joined_i = "; ".join(_sanitize_text(i) for i in sc.incorrect_statements)
-                lines.append(f"- **Incorrect Statements:** {joined_i}")
+                lines.append(
+                    f"- **Incorrect Statements:** {_join_prose_items(sc.incorrect_statements)}"
+                )
             if sc.unsupported_claims:
-                joined_u = "; ".join(_sanitize_text(u) for u in sc.unsupported_claims)
-                lines.append(f"- **Unsupported Technical Claims:** {joined_u}")
+                unsup_txt = _join_prose_items(sc.unsupported_claims)
+                lines.append(f"- **Unsupported Technical Claims:** {unsup_txt}")
             if sc.relevant_evidence:
                 lines.append(f"- **Relevant Evidence:** {', '.join(sc.relevant_evidence)}")
             if sc.recommended_improvement:
